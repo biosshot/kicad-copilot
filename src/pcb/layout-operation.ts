@@ -29,6 +29,8 @@ type LocalOperation = {
     done: Promise<void>;
     result?: LayoutResult;
     error?: Error;
+    /** Stored layout whose application failed or has not completed; apply_operation retries it. */
+    pendingApply?: { layoutId: string; status: 'ok' | 'failed_with_layout' };
 };
 const operations = new Map<string, LocalOperation>();
 let starting = false;
@@ -70,7 +72,12 @@ async function saveDebugArtifact(response: MakePcbLayoutResponse, layoutId: stri
     return saveDataUrl(first?.svg_url || first?.svg, `${layoutId}-debug`);
 }
 
-async function finishResponse(active: ActivePcbLayout, response: MakePcbLayoutResponse, signal: AbortSignal) {
+async function finishResponse(
+    active: ActivePcbLayout,
+    response: MakePcbLayoutResponse,
+    signal: AbortSignal,
+    onStored?: (layoutId: string, status: 'ok' | 'failed_with_layout') => void,
+) {
     signal.throwIfAborted();
     if (!response.pcb) return pcbLayoutWithoutPlacementResult(active.operation_id, response);
     const layoutId = randomUUID();
@@ -94,16 +101,29 @@ async function finishResponse(active: ActivePcbLayout, response: MakePcbLayoutRe
         debug_path: debugPath,
         created_at: Date.now(),
     });
+    onStored?.(layoutId, status);
     await enqueueMutation(() => {
         signal.throwIfAborted();
         return assemblePcbLayout(active.pcb_path, layoutId);
     });
+    return layoutApplied(active, layoutId, status, response.content || response.error, previewPath, previewSvgPath, debugPath);
+}
+
+function layoutApplied(
+    active: ActivePcbLayout,
+    layoutId: string,
+    status: 'ok' | 'failed_with_layout',
+    content: string | undefined,
+    previewPath?: string,
+    previewSvgPath?: string,
+    debugPath?: string,
+) {
     return {
         status,
         applied: true,
         operation_id: active.operation_id,
         layout_id: layoutId,
-        ...(status === 'failed_with_layout' && response.content ? { message: response.content } : {}),
+        ...(status === 'failed_with_layout' && content ? { message: content } : {}),
         ...(previewPath ? { preview_path: previewPath } : {}),
         ...(previewSvgPath ? { preview_svg_path: previewSvgPath } : {}),
         ...(debugPath ? { debug_path: debugPath } : {}),
@@ -154,7 +174,9 @@ export async function makePcbLayout(pcbPath: string, file: string, waitMs = 30_0
                     signal: current.controller.signal,
                     onProgress: (progress: PcbLayoutProgress) => { current.progress = progress; },
                 });
-                current.result = await finishResponse(active, response as MakePcbLayoutResponse, current.controller.signal);
+                current.result = await finishResponse(active, response as MakePcbLayoutResponse, current.controller.signal,
+                    (layoutId, status) => { current.pendingApply = { layoutId, status }; });
+                current.pendingApply = undefined;
             } catch (error) {
                 current.error = error instanceof Error ? error : new Error(String(error));
             } finally {
@@ -172,6 +194,32 @@ export async function makePcbLayout(pcbPath: string, file: string, waitMs = 30_0
         starting = false;
     }
     return wait(operation, waitMs);
+}
+
+export function listPcbLayoutOperations() {
+    return [...operations.values()].map(operation => ({
+        operation_id: operation.active.operation_id,
+        kind: 'pcb-layout' as const,
+        status: operation.running ? 'running' as const : operation.error ? 'failed' as const : 'completed' as const,
+        stage: operation.running ? operation.progress?.stage ?? 'running' : operation.error ? 'failed' : 'completed',
+        target: operation.active.pcb_path,
+        ...(operation.pendingApply ? { apply_pending: true } : {}),
+        ...(operation.error ? { error: operation.error.message } : {}),
+    }));
+}
+
+/** Retry applying a stored layout that was generated but not written to the PCB. */
+export async function applyPcbLayout(operationId: string) {
+    const operation = operations.get(operationId);
+    if (!operation) throw new Error(`PCB layout operation not found or interrupted: ${operationId}`);
+    if (operation.running) throw new Error('operation is still running; use wait_operation');
+    const pending = operation.pendingApply;
+    if (!pending) throw new Error('nothing to apply: the layout was already applied or none was generated');
+    await enqueueMutation(() => assemblePcbLayout(operation.active.pcb_path, pending.layoutId));
+    operation.pendingApply = undefined;
+    operation.error = undefined;
+    operation.result = layoutApplied(operation.active, pending.layoutId, pending.status, undefined);
+    return operation.result;
 }
 
 export async function waitPcbLayout(operationId: string, waitMs = 30_000) {

@@ -3,10 +3,12 @@ import {
     type AnalysisResult,
     type LifecycleAuditOptions,
 } from './kicad-happy';
+import { resolve } from 'node:path';
 import { createOperationId } from '../operations/id';
 
 type LifecycleOperation = {
     id: string;
+    path?: string;
     status: 'running' | 'completed' | 'failed' | 'cancelled';
     stage: string;
     result?: AnalysisResult;
@@ -16,6 +18,14 @@ type LifecycleOperation = {
 };
 
 const operations = new Map<string, LifecycleOperation>();
+
+export function listLifecycleOperations() {
+    return [...operations.values()].map(operation => ({
+        operation_id: operation.id, kind: 'lifecycle' as const, status: operation.status,
+        stage: operation.stage, target: operation.path,
+        ...(operation.error ? { error: operation.error } : {}),
+    }));
+}
 
 function publicStatus(operation: LifecycleOperation) {
     if (operation.status === 'completed') return operation.result!;
@@ -79,6 +89,7 @@ export async function auditLifecycle(
     const done = new Promise<void>(resolvePromise => { resolveDone = resolvePromise; });
     const operation: LifecycleOperation = {
         id,
+        path: resolve(path),
         status: 'running',
         stage: 'starting',
         controller,

@@ -6,6 +6,10 @@ import { getPcbComponentSizes } from '../../pcb/component-sizes';
 import { importPcbChanges } from '../../pcb/import';
 import { makePcbLayout } from '../../pcb/layout-operation';
 import { runPcbRouterDsl } from '../../routing/routing-operation';
+import { checkPcbDrc, getPcbDrcRules } from '../../pcb/drc';
+import { getPcbStackLayers, inspectComponent, inspectNet } from '../../pcb/inspect';
+import { previewPcb } from '../../pcb/preview';
+import { validatePcbDsl } from '../../pcb/validate-dsl';
 import { DOCS_DIR } from '../../utils/dirs';
 import { enqueueMutation } from '../../utils/mutation-queue';
 import { runTool } from '../../utils/tool-result';
@@ -32,6 +36,74 @@ export function registerPcbTools(server: McpServer) {
             wait_ms: z.number().int().min(1_000).max(55_000).default(30_000),
         }),
     }, async ({ path, file, wait_ms }) => runTool(() => runPcbAnalysis(path, file, wait_ms)));
+
+    const readOnly = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+    const pcbPath = z.string().min(1).describe('Target .kicad_pcb path.');
+
+    server.registerTool('get_pcb_stack_layers', {
+        title: 'Get PCB Stack Layers',
+        description: 'Return the copper layer count, each copper layer with its side and whether routing is allowed, and the signal routing layers of a .kicad_pcb.',
+        annotations: readOnly,
+        inputSchema: z.object({ path: pcbPath }),
+    }, async ({ path }) => runTool(() => getPcbStackLayers(path)));
+
+    server.registerTool('inspect_net', {
+        title: 'Inspect PCB Net',
+        description: 'Inspect one net of a .kicad_pcb: found, pads (component.pad), layers, routed length in mm (total and per layer), via count, track width min/max, segment count, zones and bbox. Connectivity is not inferred from geometry; use check_pcb_drc for unconnected items.',
+        annotations: readOnly,
+        inputSchema: z.object({ path: pcbPath, net: z.string().min(1).describe('Net name to inspect, e.g. GND or /SDA.') }),
+    }, async ({ path, net }) => runTool(() => inspectNet(path, net)));
+
+    server.registerTool('inspect_component', {
+        title: 'Inspect PCB Component',
+        description: 'Return a footprint by designator (pose, side, value, footprint, pads with nets) and its nearest neighbouring components within the radius, sorted by distance between footprint origins.',
+        annotations: readOnly,
+        inputSchema: z.object({
+            path: pcbPath,
+            designator: z.string().min(1).describe('Component designator, e.g. R1.'),
+            radius: z.number().min(0.1).max(100).default(10).describe('Neighbour search radius in millimeters.'),
+        }),
+    }, async ({ path, designator, radius }) => runTool(() => inspectComponent(path, designator, radius)));
+
+    server.registerTool('get_pcb_drc_rules', {
+        title: 'Get PCB DRC Rules',
+        description: 'Return the design rules stored in the KiCad project next to the PCB: global limits, net classes (clearance, track width, vias, differential pairs), net class patterns and assignments, and custom .kicad_dru rule names and source.',
+        annotations: readOnly,
+        inputSchema: z.object({ path: pcbPath }),
+    }, async ({ path }) => runTool(() => getPcbDrcRules(path)));
+
+    server.registerTool('check_pcb_drc', {
+        title: 'Check PCB DRC',
+        description: 'Run native KiCad DRC (kicad-cli pcb drc) on the saved PCB without modifying it. Returns counts, violations and unconnected items grouped by type and severity, with positions in mm. Zones are not refilled, so stale fills can report false results.',
+        annotations: readOnly,
+        inputSchema: z.object({
+            path: pcbPath,
+            limit: z.number().int().min(1).max(200).default(24)
+                .describe('Maximum violation details returned per category, shared across groups.'),
+        }),
+    }, async ({ path, limit }) => runTool(() => checkPcbDrc(path, limit)));
+
+    server.registerTool('preview_pcb', {
+        title: 'Preview PCB',
+        description: 'Render the saved .kicad_pcb to PNG and SVG with kicad-cli and return their paths. Zone fills are shown as last saved.',
+        annotations: readOnly,
+        inputSchema: z.object({
+            path: pcbPath,
+            layers: z.array(z.string().min(1)).optional()
+                .describe('KiCad layer names, e.g. ["F.Cu","Edge.Cuts"]. Default: both copper layers, silkscreen and Edge.Cuts.'),
+            width_px: z.number().int().min(300).max(4000).default(1600),
+        }),
+    }, async ({ path, layers, width_px }) => runTool(() => previewPcb(path, { layers, width_px })));
+
+    server.registerTool('validate_pcb_dsl', {
+        title: 'Validate PCB DSL',
+        description: `Validate a JavaScript PCB placement DSL file against the PCB and its associated schematic without placing anything or writing files. Returns error, warning and info diagnostics. Run import_pcb_changes first if the PCB is not synchronized. PCB instructions: ${PCB_DOC_PATH}`,
+        annotations: readOnly,
+        inputSchema: z.object({
+            path: pcbPath,
+            file: z.string().min(1).describe('JavaScript PCB layout DSL file path, as for make_pcb_layout.'),
+        }),
+    }, async ({ path, file }) => runTool(() => validatePcbDsl(path, file)));
 
     server.registerTool(
         'import_pcb_changes',

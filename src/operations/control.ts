@@ -1,7 +1,7 @@
-import { cancelLifecycle, waitLifecycle } from '../analysis/lifecycle-operation';
-import { cancelPcbAnalysis, waitPcbAnalysis } from '../analysis/pcb-operation';
-import { cancelPcbLayout, waitPcbLayout } from '../pcb/layout-operation';
-import { cancelPcbDsl, waitPcbDsl } from '../routing/routing-operation';
+import { cancelLifecycle, listLifecycleOperations, waitLifecycle } from '../analysis/lifecycle-operation';
+import { cancelPcbAnalysis, listPcbAnalysisOperations, waitPcbAnalysis } from '../analysis/pcb-operation';
+import { applyPcbLayout, cancelPcbLayout, listPcbLayoutOperations, waitPcbLayout } from '../pcb/layout-operation';
+import { cancelPcbDsl, listPcbDslOperations, waitPcbDsl } from '../routing/routing-operation';
 import { parseOperationId } from './id';
 
 export async function waitOperation(operationId: string, waitMs = 30_000) {
@@ -18,4 +18,23 @@ export async function cancelOperation(operationId: string) {
     if (kind === 'pcb-dsl') return cancelPcbDsl(operationId);
     if (kind === 'pcb-analysis') return cancelPcbAnalysis(operationId);
     return cancelLifecycle(operationId);
+}
+
+/** Operations known to this MCP process, including IDs lost when an initial wait was cancelled. */
+export function listOperations() {
+    return {
+        operations: [
+            ...listPcbLayoutOperations(),
+            ...listPcbDslOperations(),
+            ...listPcbAnalysisOperations(),
+            ...listLifecycleOperations(),
+        ],
+    };
+}
+
+/** Retry applying a prepared result. Only PCB layouts keep a result that can be applied later. */
+export async function applyOperation(operationId: string) {
+    const { kind } = parseOperationId(operationId);
+    if (kind === 'pcb-layout') return applyPcbLayout(operationId);
+    throw new Error(`${kind} operations have no prepared result to apply; run the tool again.`);
 }

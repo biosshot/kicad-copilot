@@ -3,10 +3,10 @@ import * as z from 'zod/v4';
 import { createDocument } from '../kicad/create-document';
 import { getProjectInfo } from '../kicad/project-tree';
 import { getSchematic } from '../kicad/schematic-reader';
-import { randomUUID } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { SKILL_DOC_PATH, TEMP_DIR } from '../utils/dirs';
+import { annotateDesignators } from '../circuit/annotate';
+import { compactSchematicGroups } from '../circuit/groups';
+import { previewComponent } from '../pcb/preview';
+import { SKILL_DOC_PATH } from '../utils/dirs';
 import { enqueueMutation } from '../utils/mutation-queue';
 import { runTool } from '../utils/tool-result';
 
@@ -20,18 +20,7 @@ export function registerDocumentTools(server: McpServer) {
                 path: z.string().min(1).describe('Target .kicad_sch file path.'),
             }),
         },
-        async ({ path }) => runTool(async () => {
-            const schematic = await getSchematic(path);
-            if (schematic.components.length <= 40) return schematic;
-
-            await mkdir(TEMP_DIR, { recursive: true });
-            const savePath = join(TEMP_DIR, `sch-${randomUUID().slice(0, 8)}.json`);
-            await writeFile(savePath, JSON.stringify(schematic, null, 2));
-            return {
-                message: `Schematic too big, so it was saved to a file. components len: ${schematic.components.length}`,
-                path: savePath,
-            };
-        }),
+        async ({ path }) => runTool(() => getSchematic(path)),
     );
 
     server.registerTool(
@@ -74,5 +63,47 @@ export function registerDocumentTools(server: McpServer) {
             }),
         },
         async ({ path }) => runTool(() => getProjectInfo(path)),
+    );
+
+    server.registerTool(
+        'get_schematic_groups',
+        {
+            title: 'Get Schematic Groups',
+            description: 'Return heuristic component groups and non-rail wire islands for one .kicad_sch page. maybe_blocks and wires[].pins are space-separated references; groups may omit singleton or ambiguous components. Ground and power rails never join groups. Use get_schematic for values, pin names and the electrical netlist.',
+            annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+            inputSchema: z.object({ path: z.string().min(1).describe('Target .kicad_sch file path.') }),
+        },
+        async ({ path }) => runTool(async () => compactSchematicGroups(await getSchematic(path))),
+    );
+
+    server.registerTool(
+        'annotate_designators',
+        {
+            title: 'Annotate Schematic Designators',
+            description: 'Annotate component designators across every sheet of the KiCad project that contains the given schematic. Prefixes are preserved exactly; only trailing numbers are assigned, and units of one multi-unit part share a designator. Saves a checkpoint of each changed sheet. Run import_pcb_changes afterwards to carry new designators into the PCB.',
+            annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+            inputSchema: z.object({
+                path: z.string().min(1).describe('Any .kicad_sch of the project; the whole hierarchy is annotated.'),
+                mode: z.enum(['preserve', 'resequence']).default('preserve').describe(
+                    'preserve changes only duplicate or unnumbered designators; resequence recalculates every trailing number in sheet and position order.',
+                ),
+            }),
+        },
+        async ({ path, mode }) => runTool(() => enqueueMutation(() => annotateDesignators(path, mode))),
+    );
+
+    server.registerTool(
+        'preview_component',
+        {
+            title: 'Preview Component Symbol',
+            description: 'Render every unit of a library symbol with pin numbers and names to PNG files and return their paths. Pass part_uuid from component_search, or symbol_library (.kicad_sym) with symbol.',
+            annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+            inputSchema: z.object({
+                part_uuid: z.string().nullable().optional(),
+                symbol_library: z.string().nullable().optional().describe('Path to a .kicad_sym file.'),
+                symbol: z.string().nullable().optional().describe('Symbol name inside symbol_library.'),
+            }),
+        },
+        async (input) => runTool(() => previewComponent(input)),
     );
 }

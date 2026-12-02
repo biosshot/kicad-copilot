@@ -222,6 +222,17 @@ export async function runPcbRouterDsl(
     return wait(operation, waitMs);
 }
 
+export function listPcbDslOperations() {
+    return [...operations.values()].map(operation => ({
+        operation_id: operation.id,
+        kind: 'pcb-dsl' as const,
+        status: operation.status,
+        stage: operation.stage,
+        target: operation.path,
+        ...(operation.error ? { error: operation.error } : {}),
+    }));
+}
+
 export async function waitPcbDsl(operationId: string, waitMs = 30_000) {
     const operation = operations.get(operationId);
     if (!operation) throw new Error(`PCB DSL operation not found: ${operationId}`);

@@ -358,7 +358,7 @@ function yes(node: ReturnType<typeof parseSExpression>, head: string, fallback: 
     return value === undefined ? fallback : value === 'yes';
 }
 
-async function reachableSchematicFiles(rootPath: string) {
+export async function reachableSchematicFiles(rootPath: string) {
     const root = resolve(rootPath);
     const projectDirectory = dirname(root);
     const queue = [root];

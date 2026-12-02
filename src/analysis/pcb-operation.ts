@@ -69,6 +69,7 @@ async function analyze(path: string, file: string, operation: PcbAnalysisOperati
 
 type PcbAnalysisOperation = {
     id: string;
+    path?: string;
     stage: string;
     controller: AbortController;
     result?: Awaited<ReturnType<typeof analyze>> | { status: 'cancelled' | 'failed'; operation_id: string; error?: string };
@@ -81,6 +82,16 @@ function getOperation(id: string) {
     const operation = operations.get(id);
     if (!operation) throw new Error(`PCB analysis operation not found: ${id}`);
     return operation;
+}
+
+export function listPcbAnalysisOperations() {
+    return [...operations.values()].map(operation => {
+        const status = operation.result ? String((operation.result as { status?: string }).status ?? 'completed') : 'running';
+        return {
+            operation_id: operation.id, kind: 'pcb-analysis' as const, status,
+            stage: operation.result ? status : operation.stage, target: operation.path,
+        };
+    });
 }
 
 export async function waitPcbAnalysis(id: string, waitMs: number) {
@@ -101,7 +112,7 @@ export function runPcbAnalysis(path: string, file: string, waitMs: number) {
     if (active) throw new Error(`PCB analysis already running: ${active.id}`);
     let id: string;
     do id = createOperationId('pcb-analysis'); while (operations.has(id));
-    const operation: PcbAnalysisOperation = { id, stage: 'capturing', controller: new AbortController() };
+    const operation: PcbAnalysisOperation = { id, path: resolve(path), stage: 'capturing', controller: new AbortController() };
     operations.set(id, operation);
     operation.done = analyze(resolve(path), resolve(file), operation).then(result => {
         operation.result = result;
