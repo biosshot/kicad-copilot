@@ -4,6 +4,20 @@ import { getSchematicContext } from './schematic-reader';
 import { children, nativeAsset, nativeProperty, position, scalar, SchematicAsset, sheetFilePath as resolveSheetFile } from './schematic-assets';
 import { placeLocalSymbol } from './local-symbol-writer';
 import { parseSignal } from './scoped-signals';
+
+// Canonical net identity: `+3V3` and `global:+3V3` are one net. Empty/NC signals have no net.
+function netKey(signal: string | undefined): string | undefined {
+    if (!signal) return undefined;
+    try {
+        const ref = parseSignal(signal);
+        if (ref.kind === 'empty' || ref.kind === 'nc') return undefined;
+        return `${ref.kind}\u0000${ref.kind === 'global' ? '' : ref.sheet}\u0000${ref.name}`;
+    } catch { return signal; }
+}
+function sameNet(a: string | undefined, b: string | undefined): boolean {
+    const left = netKey(a);
+    return left !== undefined && left === netKey(b);
+}
 import { readPage } from './schematic-connectivity';
 import { layoutSymbolFields } from './schematic-field-layout';
 import { ConvertedComponent, convertComponent } from '../components/converter';
@@ -2269,7 +2283,7 @@ export async function applyCircuitAssembly(
         for (const point of [...requestedJunctions, ...calculatedJunctions(normalizedSegments)]) {
             if (wireDirectionsAtPoint(point, normalizedSegments) < 3) continue;
             // Never join two different nets: a junction where a foreign wire crosses would short them.
-            if (new Set(normalizedSegments.filter(segment => pointOnSegment(point, segment.start, segment.end)).map(segment => segment.signal)).size > 1) continue;
+            if (new Set(normalizedSegments.filter(segment => pointOnSegment(point, segment.start, segment.end)).map(segment => netKey(segment.signal))).size > 1) continue;
             const key = pointKey(point);
             if (addedJunctions.has(key)) continue;
             addedJunctions.add(key);
@@ -2414,8 +2428,17 @@ export async function applyCircuitAssembly(
                 top: Math.min(s.start.y, s.end.y), bottom: Math.max(s.start.y, s.end.y) });
             // Power glyphs and their stems are never crossed or covered, at any level but the emergency one.
             const glyphAnchors = new Set(namedMarkers.filter(m => labelClass(m.signal) !== 'text').map(m => pointKey(m.point)));
-            const stems = obstacles.filter(o => o.signal && o.signal !== signal && labelClass(o.signal) !== 'text'
+            const stems = obstacles.filter(o => o.signal && !sameNet(o.signal, signal) && labelClass(o.signal) !== 'text'
                 && (glyphAnchors.has(pointKey(o.start)) || glyphAnchors.has(pointKey(o.end))));
+            // Net of a terminal point: a named marker there, else the single net of the wires through it; unknown blocks.
+            const netAt = (point: Point): string | undefined => {
+                const key = pointKey(point);
+                const marker = namedMarkers.find(m => pointKey(m.point) === key);
+                if (marker) return marker.signal;
+                const nets = new Map<string | undefined, string>();
+                for (const o of obstacles) if (o.signal && pointOnSegment(point, o.start, o.end)) nets.set(netKey(o.signal), o.signal);
+                return nets.size === 1 && !nets.has(undefined) ? [...nets.values()][0] : undefined;
+            };
             const attempt = (points: Point[], terminalAngle: number, level: number): PlannedConnection | undefined => {
                 const strict = level >= 1;
                 const terminal = points[points.length - 1];
@@ -2430,7 +2453,7 @@ export async function applyCircuitAssembly(
                     // Label text must stay clear of other labels (a small tolerance for the glyph margins).
                     if (kind === 'text' && boxes.some(box => intersects(translated(text, { x: 0, y: 0 }, -.25), box))) return undefined;
                     // Label text must not sit on another net's wire either.
-                    if (kind === 'text' && obstacles.some((obstacle) => obstacle.signal !== signal && intersects(text, segmentRect(obstacle)))) return undefined;
+                    if (kind === 'text' && obstacles.some((obstacle) => !sameNet(obstacle.signal, signal) && intersects(text, segmentRect(obstacle)))) return undefined;
                 }
                 const segments = points.slice(1).flatMap((point, index): RoutedSegment[] => (
                     pointKey(points[index]) === pointKey(point) ? [] : [{ start: points[index], end: point, signal }]
@@ -2443,13 +2466,15 @@ export async function applyCircuitAssembly(
                 }
                 // Collisions only: another pin or terminal on the wire, a foreign net, a body.
                 if (otherPins.some((point) => segments.some((segment) => pointOnSegment(point, segment.start, segment.end)))) return undefined;
-                if (terminals.some((point) => segments.some((segment) => pointOnSegment(point, segment.start, segment.end)))) return undefined;
-                if (obstacles.some((obstacle) => obstacle.signal !== signal
+                // Terminals and junctions of the same net may be run along or through; foreign or unknown ones block.
+                if (terminals.some((point) => segments.some((segment) => pointOnSegment(point, segment.start, segment.end))
+                    && !sameNet(netAt(point), signal))) return undefined;
+                if (obstacles.some((obstacle) => !sameNet(obstacle.signal, signal)
                     && segments.some((segment) => segmentsConflict(segment, obstacle)))) return undefined;
-                if (obstacles.some((obstacle) => pointOnSegment(terminal, obstacle.start, obstacle.end))) return undefined;
+                if (obstacles.some((obstacle) => pointOnSegment(terminal, obstacle.start, obstacle.end) && !sameNet(obstacle.signal, signal))) return undefined;
                 if (strict && segments.some(s => powerGlyphRects.some(glyph => intersects(glyph, segmentRect(s))))) return undefined;
                 // A clean stub never crosses another net's wire; crossing is a last resort.
-                if (level >= 2 && obstacles.some(obstacle => obstacle.signal !== signal
+                if (level >= 2 && obstacles.some(obstacle => !sameNet(obstacle.signal, signal)
                     && segments.some(segment => perpendicularIntersection(segment, obstacle)))) return undefined;
                 if (level >= 0 && segments.some(s => labelObstacles.some(r => r.owner !== designator && intersects(segmentRect(s), r)))) return undefined;
                 return { segments, terminal, terminalAngle, label };
