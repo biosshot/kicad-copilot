@@ -3,7 +3,7 @@ import { basename } from 'node:path';
 import { saveCheckpoint } from '../checkpoints/store';
 import { resolveFootprintDefinition } from '../kicad/footprint-library';
 import { normalizeEasyEdaFootprintGeometry } from '../kicad/footprint-normalization';
-import { setFootprintAt, setFootprintSide } from '../kicad/board-assemble';
+import { placeLibraryFootprint } from '../kicad/board-assemble';
 import {
     childText,
     footprintAt,
@@ -319,10 +319,9 @@ export async function importPcbChanges(pcbPathInput: string, schematicOverride?:
             next[1] = token(component.footprint_name, true);
             const placement = current ? footprintAt(current) : stagingAt(pcb.root, added++);
             const layer = current ? footprintLayer(current) : 'F.Cu';
-            setFootprintSide(next, layer === 'B.Cu' ? 'B.Cu' : 'F.Cu');
-            setFootprintAt(next, placement.x, placement.y, placement.rotate);
             updateFootprintMetadata(pcb.root, next, component, schematicPath, pcb.version);
             normalizeEasyEdaFootprintGeometry(next);
+            placeLibraryFootprint(next, layer === 'B.Cu' ? 'B.Cu' : 'F.Cu', placement.x, placement.y, placement.rotate);
             if (current) replaceRootItem(pcb.root, current, next);
             else pcb.root.push(next);
             current = next;

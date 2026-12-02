@@ -68,6 +68,44 @@ function rotateFootprintChildAngles(footprint: SExpression[], delta: number) {
     }
 }
 
+const MIRROR_POINT_HEADS = new Set(['start', 'mid', 'end', 'center', 'xy']);
+
+/**
+ * Convert a library footprint (top side, rotation 0) into the form KiCad stores in a
+ * board file: B.Cu footprints keep mirrored local geometry and pad/text angles are
+ * absolute (local angle plus the footprint rotation).
+ */
+export function placeLibraryFootprint(
+    node: SExpression[], side: 'F.Cu' | 'B.Cu', x: number, y: number, rotation: number,
+) {
+    setFootprintSide(node, side);
+    if (side === 'B.Cu') mirrorFootprintGeometry(node);
+    rotateFootprintChildAngles(node, rotation);
+    setFootprintAt(node, x, y, rotation);
+}
+
+function negateAngle(at: SExpression[]) {
+    if (at.length < 4) return;
+    const angle = Number(atom(at[3]));
+    if (Number.isFinite(angle)) at[3] = token(String(normalizeRotation(-angle)));
+}
+
+function mirrorFootprintGeometry(node: SExpression[]) {
+    for (const child of node) {
+        if (!isSExpressionList(child)) continue;
+        const head = listHead(child);
+        if (head === 'at' || head === 'model' || head === 'layer') continue;
+        visitSExpression(child, (item) => {
+            const itemHead = listHead(item);
+            if (itemHead === 'at' || (itemHead && MIRROR_POINT_HEADS.has(itemHead))) {
+                const py = Number(atom(item[2]));
+                if (Number.isFinite(py)) item[2] = token(String(Object.is(py, 0) ? 0 : -py));
+                if (itemHead === 'at') negateAngle(item);
+            }
+        });
+    }
+}
+
 function kicadPoint(point: { x: number; y: number }) {
     return { x: point.x, y: -point.y };
 }

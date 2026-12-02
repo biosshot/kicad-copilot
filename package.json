@@ -38,6 +38,7 @@
     "test:routing-live": "npm run build && node dist-tests/test-routing-live.js",
     "test:routing-integration": "npm run build && node dist-tests/test-routing-integration.js",
     "test:analysis": "npm run build && node dist-tests/test-analysis.js",
+    "test:import-pad-orientation": "node scripts/test-import-pad-orientation.mjs",
     "test:pcb-analysis": "node scripts/test-pcb-analysis-v2.mjs",
     "test:schematic-hierarchy": "npm run build && node dist-tests/test-schematic-hierarchy.js",
     "test:mcp-ldo": "npm run build && node dist-tests/test-mcp-ldo.js",
