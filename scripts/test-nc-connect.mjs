@@ -30,6 +30,10 @@ try {
     await call({ external_connect: [{ designator: 'U1', pin_number: '9', signal_name: 'local:Buck3V:SS' }] });
     assert.equal(await countNc(), before, 'no-connect marker removed when the pin is reconnected');
     console.log('test-nc-connect: all assertions passed');
+} catch (error) {
+    // CI runners have no KiCad installed; this test needs kicad-cli.
+    if (!String(error?.message ?? error).includes('kicad-cli not found')) throw error;
+    console.log('test-nc-connect: skipped (kicad-cli not found)');
 } finally {
     await rm(dir, { recursive: true, force: true });
 }
