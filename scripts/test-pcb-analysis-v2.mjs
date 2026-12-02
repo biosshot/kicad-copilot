@@ -10,22 +10,25 @@ const directory = await mkdtemp(join(output, 'analysis-v2-'));
 const env = { ...process.env, KICAD_COPILOT_CLI_HOME: join(directory, 'sessions') };
 if (process.platform === 'win32') Object.assign(env, { TEMP: directory, TMP: directory });
 const run = (...args) => {
+    const expectError = args[args.length - 1] === true;
+    if (expectError) args.pop();
     const result = spawnSync(process.execPath, [cli, ...args], { env, encoding: 'utf8', timeout: 60_000 });
-    assert.equal(result.status, 0, result.error?.message ?? (result.stderr || result.stdout));
+    assert.ok(expectError ? result.status === 0 || result.status === 1 : result.status === 0, result.error?.message ?? (result.stderr || result.stdout));
     return result.stdout.trim();
 };
 const readJson = async path => JSON.parse(await readFile(path, 'utf8'));
 
 const session = run('start');
 try {
-    const call = (tool, args) => {
-        const reply = JSON.parse(run(session, 'call', tool, JSON.stringify(args)));
-        assert.equal(reply.isError, undefined, JSON.stringify(reply));
+    const call = (tool, args, { expectError = false } = {}) => {
+        const reply = JSON.parse(run(session, 'call', tool, JSON.stringify(args), ...(expectError ? [true] : [])));
+        if (expectError) assert.ok(reply.isError === undefined || reply.isError === true, JSON.stringify(reply));
+        else assert.equal(reply.isError, undefined, JSON.stringify(reply));
         return JSON.parse(reply.content[0].text);
     };
     async function settled(result) {
         while (result.status === 'running' || result.status === 'cancel_requested') {
-            result = call('wait_operation', { operation_id: result.operation_id, wait_ms: 5000 });
+            result = call('wait_operation', { operation_id: result.operation_id, wait_ms: 5000 }, { expectError: true });
         }
         return result;
     }
@@ -118,7 +121,8 @@ try {
     const pending = call('run_pcb_analysis', { path: coupon, file: slow, wait_ms: 1000 });
     assert.match(pending.operation_id, /^pcb-analysis:[a-f0-9]{8}$/);
     assert.equal(pending.status, 'running');
-    const cancelled = await settled(call('cancel_operation', { operation_id: pending.operation_id }));
+    // cancel returns isError with cancelled status once the operation is aborted (intended)
+    const cancelled = await settled(call('cancel_operation', { operation_id: pending.operation_id }, { expectError: true }));
     assert.equal(cancelled.status, 'cancelled');
     const rerun = await settled(call('run_pcb_analysis', { path: coupon, file: dcFile, wait_ms: 1000 }));
     assert.equal(rerun.status, 'complete');

@@ -1,6 +1,6 @@
 {
   "name": "kicad-copilot-mcp",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "mcpName": "io.github.biosshot/kicad-copilot",
   "description": "File-oriented MCP server for KiCad schematics, PCB placement, and routing DSL workflows",
   "type": "module",

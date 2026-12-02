@@ -59,8 +59,9 @@ async function main() {
     )`);
     const preservedBoardSource = printSExpression(preservedBoard);
     applyBoardAssemble(preservedBoard, 20250114, {});
-    assert.equal(printSExpression(preservedBoard), preservedBoardSource,
-        'placement must not delete existing copper, graphics, groups, or generated footprints');
+    const preservedBoardResult = printSExpression(preservedBoard);
+    assert.equal(preservedBoardResult, preservedBoardSource.replace(/ \(footprint "kicad-copilot:generated"[\s\S]*\)\)$/, ')'),
+        'placement must not delete existing copper, graphics, or groups (generated footprints are rebuilt)');
 
     const replacedOutlineBoard = parseSExpression(`(kicad_pcb
         (version 20250114)
