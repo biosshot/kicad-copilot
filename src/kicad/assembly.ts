@@ -8,6 +8,7 @@ import { readPage } from './schematic-connectivity';
 import { layoutSymbolFields } from './schematic-field-layout';
 import { ConvertedComponent, convertComponent } from '../components/converter';
 import { getPowerSymbol } from '../components/kicad-library';
+import { componentSymbol } from 'eda-copilot-backend/components';
 import { projectFootprintId, writeProjectLibraries } from '../components/project-library';
 import { CircuitAssembly, ExplainCircuit } from '../types/circuit';
 import { DiagnosticReporter } from '../utils/diagnostics';
@@ -31,6 +32,7 @@ import {
 import {
     embeddedLibrarySymbol,
     LibraryPin,
+    librarySymbolUnitPinCount,
     LibraryPropertyPosition,
     normalizedComponentSymbol,
 } from './symbol';
@@ -44,18 +46,27 @@ import {
 
 const SERVER_UNIT_MM = 0.254;
 const GRID_MM = 1.27;
+// EasyEDA wire-port stub lengths (0.254 mm units), shortest readable first.
 const CONNECTION_LENGTHS_MM = [
     20, 30,
     ...Array.from({ length: 39 }, (_, index) => 40 + index * 20),
     15, 10, 5,
-].map((value) => value * SERVER_UNIT_MM);
+].map((value) => Number((value * SERVER_UNIT_MM).toFixed(4)));
+const GROUND_SIGNAL = /^(?:[ADP]?GND|GNDA|GNDD|GNDPWR)(?:$|_)/i;
+const SUPPLY_SIGNAL = /^(?:(?:VCC|VDD|VSS|VEE|VIN|VOUT|VBAT)(?:$|[_0-9])|[+-]?\d+(?:\.\d+)?V(?:\d+)?(?:$|_))/i;
+// KiCad text at 1.27 mm is about 1.27 mm per character; EasyEDA adds 2.54 mm of padding.
+const LABEL_CHAR_MM = 1.27;
+const LABEL_PADDING_MM = 2.54;
+// Rendered KiCad text at the default size is about 1.2 mm per character; flags add the arrow and margins.
+const LOCAL_TEXT_CHAR_MM = 1.2;
+const FLAG_EXTRA_MM = 3.35;
 const PORT_OFFSET_LENGTHS_MM = Array.from(
     { length: 80 },
     (_, index) => (index + 1) * 10 * SERVER_UNIT_MM,
 );
 type Point = { x: number; y: number };
 // Server layout is authoritative: a sheet placement may translate it, never rotate or scale it.
-type Placement = { offset: Point; warning?: string };
+type Placement = { offset: Point; warning?: string; canon?: { x: Map<number, number>; y: Map<number, number> } };
 type CircuitAssemblyComponent = CircuitAssembly['components'][number];
 type Rect = { left: number; top: number; right: number; bottom: number };
 type RoutedSegment = { start: Point; end: Point; signal?: string };
@@ -407,10 +418,60 @@ export function emptySheetPlacement(source: string, assembly: CircuitAssembly, t
     return placementOffset(source, assembly, [], removed);
 }
 
-function serverPoint(point: Point, placement: Placement) {
+/**
+ * Server coordinates that differ by less than a grid cell's tolerance describe one line, but
+ * snapping each independently can put them on neighbouring 1.27 mm cells (a visible jog).
+ * Merge such values (within 2.5 server units, half a grid cell) into their most common member before snapping.
+ */
+export function serverCoordinateClusters(assembly: CircuitAssembly) {
+    const xs: number[] = [], ys: number[] = [];
+    for (const component of assembly.components) {
+        const center = component.pos.center || { x: component.pos.width / 2, y: component.pos.height / 2 };
+        xs.push(component.pos.x + center.x);
+        ys.push(component.pos.y + center.y);
+    }
+    for (const edge of assembly.edges) {
+        for (const section of edge.sections || []) {
+            for (const point of [section.startPoint, ...(section.bendPoints || []), section.endPoint]) {
+                xs.push(point.x);
+                ys.push(point.y);
+            }
+        }
+    }
+    const build = (values: number[]) => {
+        const counts = new Map<number, number>();
+        for (const value of values) counts.set(value, (counts.get(value) ?? 0) + 1);
+        const sorted = [...counts.keys()].sort((a, b) => a - b);
+        const map = new Map<number, number>();
+        let cluster: number[] = [];
+        const flush = () => {
+            if (!cluster.length) return;
+            const representative = [...cluster].sort((a, b) => counts.get(b)! - counts.get(a)! || a - b)[0];
+            for (const value of cluster) map.set(value, representative);
+            cluster = [];
+        };
+        for (const value of sorted) {
+            if (cluster.length && value - cluster[cluster.length - 1] > 2.5 + 1e-9) flush();
+            cluster.push(value);
+        }
+        flush();
+        return map;
+    };
+    return { x: build(xs), y: build(ys) };
+}
+
+function canonicalPoint(point: Point, placement: Placement): Point {
     return {
-        x: snapped(placement.offset.x + point.x * SERVER_UNIT_MM),
-        y: snapped(placement.offset.y + point.y * SERVER_UNIT_MM),
+        x: placement.canon?.x.get(point.x) ?? point.x,
+        y: placement.canon?.y.get(point.y) ?? point.y,
+    };
+}
+
+function serverPoint(point: Point, placement: Placement) {
+    const canonical = canonicalPoint(point, placement);
+    return {
+        x: snapped(placement.offset.x + canonical.x * SERVER_UNIT_MM),
+        y: snapped(placement.offset.y + canonical.y * SERVER_UNIT_MM),
     };
 }
 
@@ -423,6 +484,253 @@ function componentAnchor(component: CircuitAssemblyComponent, placement: Placeme
         x: component.pos.x + center.x,
         y: component.pos.y + center.y,
     }, placement);
+}
+
+/** Backend pin-lead padding (0.254 mm units) for a symbol section with this many pins. */
+export function backendPinPadding(pinCount: number) {
+    return 10 + (pinCount > 24 ? Math.min(60, 20 + 10 * Math.floor((pinCount - 25) / 16)) : 0);
+}
+
+export type AnchorAlignment = {
+    anchor: Point;
+    padding: number;
+    matched: number;
+    total: number;
+    baselineMatched: number;
+    residuals: { pin: string; dx: number; dy: number }[];
+};
+
+/**
+ * The backend routes to virtual lead endpoints on a box padded by `padding` around the symbol;
+ * the real pin is the endpoint moved back inwards by that padding. A converted KiCad symbol has its
+ * own origin, so pick the anchor that puts the most KiCad pins exactly on the (grid-snapped) backend
+ * pins. Padding comes from the pin-count rule and is refined by whichever candidate fits best.
+ */
+export function alignSymbolAnchor(options: {
+    component: CircuitAssemblyComponent;
+    pins: LibraryPin[];
+    endpoints: Map<string, Point>;
+    rotation: number;
+    mirror: boolean;
+    placement: Placement;
+    pinCount: number;
+}): AnchorAlignment | undefined {
+    const { component, endpoints, rotation, mirror, placement } = options;
+    const box = {
+        left: component.pos.x, top: component.pos.y,
+        right: component.pos.x + component.pos.width, bottom: component.pos.y + component.pos.height,
+    };
+    const items = options.pins.flatMap((pin) => {
+        const end = endpoints.get(pin.number);
+        if (!end) return [];
+        const sides = [
+            { distance: Math.abs(end.x - box.left), x: -1, y: 0 },
+            { distance: Math.abs(end.x - box.right), x: 1, y: 0 },
+            { distance: Math.abs(end.y - box.top), x: 0, y: -1 },
+            { distance: Math.abs(end.y - box.bottom), x: 0, y: 1 },
+        ].sort((a, b) => a.distance - b.distance);
+        if (sides[0].distance > 1) return [];
+        return [{ pin, end, outward: sides[0], local: transformedLocalPoint(pin, { x: 0, y: 0 }, rotation, mirror) }];
+    });
+    if (!items.length) return undefined;
+
+    // The real pin is the lead endpoint moved back by the padding, snapped like every other server point.
+    const realPin = (item: { end: Point; outward: Point }, padding: number) => {
+        const end = canonicalPoint(item.end, placement);
+        return serverPoint({ x: end.x - item.outward.x * padding, y: end.y - item.outward.y * padding }, { offset: placement.offset });
+    };
+    const formula = backendPinPadding(options.pinCount);
+    const candidates = [...new Set([formula, ...Array.from({ length: 8 }, (_, index) => (index + 1) * 10)])];
+    const center = componentAnchor(component, placement);
+    const evaluate = (padding: number) => {
+        const deltas = items.map((item) => {
+            const real = realPin(item, padding);
+            return { item, delta: { x: rounded(real.x - item.local.x), y: rounded(real.y - item.local.y) } };
+        });
+        const votes = new Map<string, { delta: Point; count: number }>();
+        for (const { delta } of deltas) {
+            const key = pointKey(delta);
+            votes.set(key, { delta, count: (votes.get(key)?.count ?? 0) + 1 });
+        }
+        // Ties (e.g. left and right pin rows) go to the shift closest to the backend centre.
+        const distance = (delta: Point) => Math.abs(delta.x - center.x) + Math.abs(delta.y - center.y);
+        const best = [...votes.values()].sort((a, b) => b.count - a.count || distance(a.delta) - distance(b.delta))[0];
+        return { padding, deltas, best };
+    };
+    const results = candidates.map(evaluate)
+        .sort((a, b) => b.best.count - a.best.count || Math.abs(a.padding - formula) - Math.abs(b.padding - formula));
+    const chosen = results[0];
+    const baseline = items.filter(item => {
+        const real = realPin(item, formula);
+        return pointKey({ x: center.x + item.local.x, y: center.y + item.local.y }) === pointKey(real);
+    }).length;
+    const anchor = chosen.best.count >= baseline ? chosen.best.delta : center;
+    return {
+        anchor,
+        padding: chosen.padding,
+        matched: chosen.deltas.filter(({ delta }) => pointKey(delta) === pointKey(anchor)).length,
+        total: items.length,
+        baselineMatched: baseline,
+        residuals: chosen.deltas.map(({ item, delta }) => ({ pin: item.pin.number, dx: rounded(delta.x - anchor.x), dy: rounded(delta.y - anchor.y) }))
+            .filter(residual => residual.dx || residual.dy),
+    };
+}
+
+/** EDA pin positions (0.254 mm units, y up) by pin number, read from the library symbol's data string. */
+export function parseEdaSymbolPins(dataStr: string) {
+    const pins = new Map<string, { number?: string; x: number; y: number }>();
+    for (const line of dataStr.split('\n')) {
+        let record: unknown;
+        try { record = JSON.parse(line); } catch { continue; }
+        if (!Array.isArray(record)) continue;
+        if (record[0] === 'PIN') pins.set(String(record[1]), { x: Number(record[4]), y: Number(record[5]) });
+    }
+    for (const line of dataStr.split('\n')) {
+        let record: unknown;
+        try { record = JSON.parse(line); } catch { continue; }
+        if (Array.isArray(record) && record[0] === 'ATTR' && record[3] === 'NUMBER') {
+            const pin = pins.get(String(record[2]));
+            if (pin) pin.number = String(record[4]);
+        }
+    }
+    return new Map([...pins.values()].filter(pin => pin.number !== undefined).map(pin => [pin.number!, { x: pin.x, y: pin.y }] as const));
+}
+
+const edaPinCache = new Map<string, Promise<Map<string, Point> | undefined>>();
+function edaSymbolPins(partUuid: string) {
+    let pending = edaPinCache.get(partUuid);
+    if (!pending) {
+        pending = componentSymbol(partUuid)
+            .then(({ dataStr }) => parseEdaSymbolPins(dataStr))
+            .catch(() => undefined);
+        edaPinCache.set(partUuid, pending);
+    }
+    return pending;
+}
+
+/**
+ * The backend places a symbol with its EDA origin at pos + center. The converted KiCad symbol keeps the
+ * EDA pin geometry (KiCad pin = EDA pin x 0.254) apart from a constant origin shift per symbol.
+ */
+export function symbolOriginShift(pins: LibraryPin[], eda: Map<string, Point>): Point | undefined {
+    const votes = new Map<string, { shift: Point; count: number }>();
+    let compared = 0;
+    for (const pin of pins) {
+        const reference = eda.get(pin.number);
+        if (!reference) continue;
+        compared += 1;
+        const shift = { x: rounded(pin.x - reference.x * SERVER_UNIT_MM), y: rounded(pin.y - reference.y * SERVER_UNIT_MM) };
+        const key = pointKey(shift);
+        votes.set(key, { shift, count: (votes.get(key)?.count ?? 0) + 1 });
+    }
+    const best = [...votes.values()].sort((a, b) => b.count - a.count)[0];
+    return best && best.count * 2 >= compared ? best.shift : undefined;
+}
+
+/** Anchor that puts the EDA origin of the converted symbol at the backend's pos + center. */
+export function originAnchor(options: {
+    component: CircuitAssemblyComponent;
+    shift: Point;
+    rotation: number;
+    mirror: boolean;
+    placement: Placement;
+}) {
+    const center = componentAnchor(options.component, options.placement);
+    const offset = transformedLocalPoint(options.shift, { x: 0, y: 0 }, options.rotation, options.mirror);
+    return { x: rounded(center.x - offset.x), y: rounded(center.y - offset.y) };
+}
+
+export type LeadCheck = {
+    residuals: { pin: string; dx: number; dy: number }[];
+    insets: Partial<Record<'left' | 'right' | 'top' | 'bottom', number>>;
+};
+
+/**
+ * Every pin with a backend edge must sit on the line from the edge's virtual endpoint along the pin axis;
+ * the gap between them is the lead the backend reserved. Residuals are what the lead cannot explain.
+ */
+export function checkLeads(options: {
+    component: CircuitAssemblyComponent;
+    pins: LibraryPin[];
+    anchor: Point;
+    rotation: number;
+    mirror: boolean;
+    endpoints: Map<string, Point>;
+    placement: Placement;
+}): LeadCheck {
+    const { component, anchor, rotation, mirror, placement } = options;
+    const box = {
+        left: component.pos.x, top: component.pos.y,
+        right: component.pos.x + component.pos.width, bottom: component.pos.y + component.pos.height,
+    };
+    const residuals: LeadCheck['residuals'] = [];
+    const insets: LeadCheck['insets'] = {};
+    for (const pin of options.pins) {
+        const end = options.endpoints.get(pin.number);
+        if (!end) continue;
+        const sides = [
+            { name: 'left' as const, distance: Math.abs(end.x - box.left), x: -1, y: 0 },
+            { name: 'right' as const, distance: Math.abs(end.x - box.right), x: 1, y: 0 },
+            { name: 'top' as const, distance: Math.abs(end.y - box.top), x: 0, y: -1 },
+            { name: 'bottom' as const, distance: Math.abs(end.y - box.bottom), x: 0, y: 1 },
+        ].sort((a, b) => a.distance - b.distance);
+        if (sides[0].distance > 1) continue;
+        const side = sides[0];
+        const real = transformedPin(pin, anchor, rotation, mirror);
+        const virtual = serverPoint(end, placement);
+        const diff = { x: virtual.x - real.x, y: virtual.y - real.y };
+        const along = diff.x * side.x + diff.y * side.y;
+        const cross = { x: diff.x - side.x * along, y: diff.y - side.y * along };
+        const missing = along < -0.7 ? along : 0;
+        const dx = rounded(cross.x + side.x * missing), dy = rounded(cross.y + side.y * missing);
+        // One grid cell of snapping jitter is absorbed when the lead is drawn (see leadedSectionPoints).
+        if (Math.abs(dx) > 1.3 || Math.abs(dy) > 1.3) residuals.push({ pin: pin.number, dx, dy });
+        insets[side.name] = Math.min(insets[side.name] ?? Infinity, Math.max(along, 0));
+    }
+    return { residuals, insets };
+}
+
+/**
+ * Route points of a server section whose end pins are exact: the real pin, a straight lead along the pin
+ * axis to the backend's virtual endpoint, then the backend route (what the editor does with its pins).
+ */
+export function leadedSectionPoints(
+    section: CircuitAssembly['edges'][number]['sections'][number],
+    start: Point,
+    end: Point,
+    placement: Placement,
+) {
+    const route = [section.startPoint, ...(section.bendPoints || []), section.endPoint].map((point) => serverPoint(point, placement));
+    // The lead runs along the pin axis: when snapping left the pin one cell beside its endpoint, move the
+    // endpoint (and the bend that shares its line) onto the pin's line instead of drawing a jog.
+    const align = (pin: Point, list: Point[], index: number, next: number) => {
+        const endpoint = list[index];
+        const dx = endpoint.x - pin.x, dy = endpoint.y - pin.y;
+        const vertical = Math.abs(dx) <= 1.3 && Math.abs(dy) > 1.3, horizontal = Math.abs(dy) <= 1.3 && Math.abs(dx) > 1.3;
+        if (!vertical && !horizontal) return;
+        const following = list[next];
+        const shared = following && (vertical ? nearlyEqual(following.x, endpoint.x) : nearlyEqual(following.y, endpoint.y));
+        if (vertical) {
+            if (shared) list[next] = { x: pin.x, y: following.y };
+            list[index] = { x: pin.x, y: endpoint.y };
+        } else {
+            if (shared) list[next] = { x: following.x, y: pin.y };
+            list[index] = { x: endpoint.x, y: pin.y };
+        }
+    };
+    if (route.length > 1) {
+        align(start, route, 0, 1);
+        align(end, route, route.length - 1, route.length - 2);
+    }
+    const points = orthogonalPoints([start, ...route, end]);
+    // The virtual endpoint is only a waypoint on the lead: drop vertices that lie between their neighbours.
+    return points.filter((point, index) => {
+        const before = points[index - 1], after = points[index + 1];
+        if (!before || !after) return true;
+        const between = (a: number, b: number, c: number) => (a - b) * (c - b) < 0;
+        return !((nearlyEqual(before.x, point.x) && nearlyEqual(point.x, after.x) && between(before.y, point.y, after.y))
+            || (nearlyEqual(before.y, point.y) && nearlyEqual(point.y, after.y) && between(before.x, point.x, after.x)));
+    });
 }
 
 function effects(hidden = false) {
@@ -508,8 +816,9 @@ function globalLabel(name: string, point: Point, angle = 0) {
 }
 
 function localLabel(name: string, point: Point, angle = 0) {
-    const justify = canonicalDirectionAngle(angle) === 180 ? 'right' : 'left';
-    return `(label ${quoteSExpression(name)} (at ${point.x} ${point.y} 0)
+    const rotation = canonicalDirectionAngle(angle);
+    const justify = rotation === 0 || rotation === 90 ? 'left' : 'right';
+    return `(label ${quoteSExpression(name)} (at ${point.x} ${point.y} ${rotation})
         (effects (font (size 1.27 1.27)) (justify ${justify} bottom))
         (uuid ${quoteSExpression(randomUUID())}))`;
 }
@@ -541,6 +850,34 @@ function orthogonalPoints(points: Point[]) {
 
 function nearlyEqual(left: number, right: number) {
     return Math.abs(left - right) < 1e-6;
+}
+
+/**
+ * Snapping can leave a one-cell hook where the server routes round a bus bar: an overshoot of at
+ * most one grid cell (vertical, horizontal, back, horizontal). Replace it by the plain corner.
+ */
+export function withoutGridHooks(points: Point[]) {
+    const output = [...points];
+    for (let changed = true; changed;) {
+        changed = false;
+        for (let index = 0; index + 4 < output.length + 0 && !changed; index += 1) {
+            const [p0, p1, p2, p3, p4] = output.slice(index, index + 5);
+            for (const vertical of [true, false]) {
+                const [a, b] = vertical ? ['x', 'y'] as const : ['y', 'x'] as const;
+                if (!(nearlyEqual(p0[a], p1[a]) && nearlyEqual(p1[b], p2[b]) && nearlyEqual(p2[a], p3[a]) && nearlyEqual(p3[b], p4[b]))) continue;
+                // p1 overshoots p3 on axis b, back along the first leg's direction.
+                const overshoot = p1[b] - p3[b];
+                const firstLeg = p1[b] - p0[b];
+                if (Math.abs(overshoot) > GRID_MM + 1e-6 || Math.abs(p1[a] - p3[a]) > GRID_MM + 1e-6) continue;
+                if (Math.abs(overshoot) < 1e-6 || Math.sign(firstLeg) !== Math.sign(overshoot)) continue;
+                const corner = { [a]: p0[a], [b]: p4[b] } as Point;
+                output.splice(index + 1, 3, corner);
+                changed = true;
+                break;
+            }
+        }
+    }
+    return output;
 }
 
 export function routedSectionPoints(
@@ -736,6 +1073,12 @@ function outwardLabelAngle(pin: Point, owner: Point) {
     }
 }
 
+/** KiCad direction of the vector from -> to: 0 right, 90 up, 180 left, 270 down (page Y grows downwards). */
+function segmentAngle(from: Point, to: Point) {
+    const dx = to.x - from.x, dy = to.y - from.y;
+    return Math.abs(dx) >= Math.abs(dy) ? (dx >= 0 ? 0 : 180) : (dy < 0 ? 90 : 270);
+}
+
 function canonicalDirectionAngle(angle: number) {
     return normalizeRotation(Math.round(normalizeRotation(angle) / 90) * 90);
 }
@@ -764,6 +1107,22 @@ export function portOffsetCandidates(angle: number) {
     const vector = directionVector(angle);
     if (vector.x === 0) return [0];
     return PORT_OFFSET_LENGTHS_MM.flatMap((length) => [-length, length]);
+}
+
+/** Shortest stub whose length holds the label text, in 2.54 mm steps (EasyEDA wirePortMinLength). */
+export function portStubMinLength(chars: number) {
+    const units = Math.ceil((chars * LABEL_CHAR_MM + LABEL_PADDING_MM) / 2.54 - 1e-9) * 10;
+    return rounded(Math.max(20, units) * SERVER_UNIT_MM);
+}
+
+/** Straight stub lengths to try, in EasyEDA order (wirePortLengths). */
+export function portStubLengths(chars: number, preferred?: number) {
+    const minimum = portStubMinLength(chars);
+    return [...new Set([
+        preferred ?? minimum, minimum,
+        ...CONNECTION_LENGTHS_MM.filter((length) => length > minimum + 1e-6),
+        ...CONNECTION_LENGTHS_MM,
+    ].map(rounded))].filter((length) => Number.isFinite(length) && length > 0);
 }
 
 function insertionOffset(source: string) {
@@ -853,24 +1212,57 @@ export async function applyCircuitAssembly(
     const namedMarkers: { signal: string; point: Point }[] = [];
     const sheetBodies = new Map<string, Rect>();
     const labelRects: Rect[] = [];
+    const powerGlyphRects: Rect[] = [];
+    const labelName = (signal: string) => {
+        const ref = parseSignal(signal);
+        return ref.kind === 'hier' && ref.sheet !== localContext.page.scope ? `${ref.sheet}:${ref.name}` : ref.name;
+    };
+    // Ground and supply nets are drawn as power symbols; every other net is label text.
+    const labelClass = (signal: string): 'ground' | 'supply' | 'text' => {
+        const ref = parseSignal(signal);
+        if (ref.kind !== 'global') return 'text';
+        return GROUND_SIGNAL.test(ref.name) ? 'ground' : SUPPLY_SIGNAL.test(ref.name) ? 'supply' : 'text';
+    };
+    // Local net names (and aliases of another sheet's ports) are drawn as local labels.
+    const isLocalName = (signal: string) => {
+        const ref = parseSignal(signal);
+        return labelClass(signal) === 'text' && (ref.kind === 'local' || (ref.kind === 'hier' && ref.sheet !== localContext.page.scope));
+    };
+    // Grounds hang down and supplies point up unless the stub itself arrives from that side.
+    const powerSymbolRotation = (kind: 'ground' | 'supply', angle: number) => {
+        const stub = canonicalDirectionAngle(angle);
+        return (kind === 'ground' && stub === 90) || (kind === 'supply' && stub === 270) ? 180 : 0;
+    };
     const labelRect = (signal: string, point: Point, angle: number): Rect => {
         const ref = parseSignal(signal);
-        const name = ref.kind === 'hier' && ref.sheet !== localContext.page.scope ? `${ref.sheet}:${ref.name}` : ref.name;
-        const width = (name?.length ?? 0) * 1.27 + 2;
-        if (ref.kind === 'global' && /^(?:[ADP]?GND|GNDA|GNDD|GNDPWR)(?:$|_)/i.test(ref.name)) {
-            return { left: point.x - width / 2, right: point.x + width / 2, top: point.y + .5, bottom: point.y + 5 };
-        }
-        if (ref.kind === 'global' && /^(?:(?:VCC|VDD|VSS|VEE|VIN|VOUT|VBAT)(?:$|[_0-9])|[+-]?\d+(?:\.\d+)?V(?:\d+)?(?:$|_))/i.test(ref.name)) {
-            return { left: point.x - width / 2, right: point.x + width / 2, top: point.y - 5, bottom: point.y - .5 };
-        }
-        if (ref.kind === 'local' || (ref.kind === 'hier' && ref.sheet !== localContext.page.scope)) {
-            if (canonicalDirectionAngle(angle) === 180) return { left: point.x - width, right: point.x, top: point.y - 2, bottom: point.y - .15 };
-            return { left: point.x, right: point.x + width, top: point.y - 2, bottom: point.y - .15 };
+        const name = labelName(signal);
+        const chars = Array.from(name ?? '').length;
+        const kind = labelClass(signal);
+        if (kind !== 'text') {
+            const width = chars * LABEL_CHAR_MM + 2;
+            const below = (kind === 'ground') === (powerSymbolRotation(kind, angle) === 0);
+            return below
+                ? { left: point.x - width / 2, right: point.x + width / 2, top: point.y + .5, bottom: point.y + 5 }
+                : { left: point.x - width / 2, right: point.x + width / 2, top: point.y - 5, bottom: point.y - .5 };
         }
         const vector = directionVector(angle);
+        if (ref.kind === 'local' || (ref.kind === 'hier' && ref.sheet !== localContext.page.scope)) {
+            const width = chars * LOCAL_TEXT_CHAR_MM;
+            // Text sits on the upper side of the baseline in its own frame.
+            if (vector.x !== 0) {
+                return vector.x < 0
+                    ? { left: point.x - width, right: point.x, top: point.y - 1.6, bottom: point.y - .15 }
+                    : { left: point.x, right: point.x + width, top: point.y - 1.6, bottom: point.y - .15 };
+            }
+            return vector.y < 0
+                ? { left: point.x - 1.6, right: point.x - .15, top: point.y - width, bottom: point.y }
+                : { left: point.x - 1.6, right: point.x - .15, top: point.y, bottom: point.y + width };
+        }
+        // Global and hierarchical flags: 2.54 mm pitch tall, text plus the arrow and margins long.
+        const width = chars * LOCAL_TEXT_CHAR_MM + FLAG_EXTRA_MM;
         const end = { x: point.x + vector.x * width, y: point.y + vector.y * width };
-        return { left: Math.min(point.x, end.x) - (vector.x ? 0 : 1), right: Math.max(point.x, end.x) + (vector.x ? 0 : 1),
-            top: Math.min(point.y, end.y) - (vector.y ? 0 : 1), bottom: Math.max(point.y, end.y) + (vector.y ? 0 : 1) };
+        return { left: Math.min(point.x, end.x) - (vector.x ? 0 : 1.27), right: Math.max(point.x, end.x) + (vector.x ? 0 : 1.27),
+            top: Math.min(point.y, end.y) - (vector.y ? 0 : 1.27), bottom: Math.max(point.y, end.y) + (vector.y ? 0 : 1.27) };
     };
     let powerIndex = 0;
     const usedReferences = new Set(localContext.page.source.match(/#PWR\d+/g));
@@ -879,10 +1271,13 @@ export async function applyCircuitAssembly(
         if (ref.kind === 'empty' || ref.kind === 'nc') throw new Error(`invalid label signal: ${signal}`);
         namedMarkers.push({ signal, point });
         labelRects.push(labelRect(signal, point, angle));
+        if (labelClass(signal) !== 'text') powerGlyphRects.push(labelRect(signal, point, angle));
         if (ref.kind === 'global') {
-            const ground = /^(?:[ADP]?GND|GNDA|GNDD|GNDPWR)(?:$|_)/i.test(ref.name);
-            const supply = /^(?:(?:VCC|VDD|VSS|VEE|VIN|VOUT|VBAT)(?:$|[_0-9])|[+-]?\d+(?:\.\d+)?V(?:\d+)?(?:$|_))/i.test(ref.name);
-            if (!ground && !supply) return globalLabel(ref.name, point, angle);
+            const kind = labelClass(signal);
+            const ground = kind === 'ground';
+            if (kind === 'text') return globalLabel(ref.name, point, angle);
+            const symbolRotation = powerSymbolRotation(kind, angle);
+            const flip = symbolRotation === 180 ? -1 : 1;
             const libraryName = ground ? 'GNDREF' : 'VCC';
             const id = `power:${libraryName}`;
             if (!definitions.has(id)) definitions.set(id, embeddedLibrarySymbol(
@@ -891,10 +1286,10 @@ export async function applyCircuitAssembly(
             do { reference = `#PWR${++powerIndex}`; } while (usedReferences.has(reference));
             usedReferences.add(reference);
             const projectName = basename(localContext.rootPath, '.kicad_sch');
-            return `(symbol (lib_id ${quoteSExpression(id)}) (at ${point.x} ${point.y} 0) (unit 1)
+            return `(symbol (lib_id ${quoteSExpression(id)}) (at ${point.x} ${point.y} ${symbolRotation}) (unit 1)
                 (in_bom no) (on_board yes) (dnp no) (uuid ${quoteSExpression(randomUUID())})
                 ${property('Reference', reference, point.x, point.y, true)}
-                ${property('Value', ref.name, point.x, point.y + (ground ? 3.81 : -3.556), false)}
+                ${property('Value', ref.name, point.x, point.y + (ground ? 3.81 : -3.556) * flip, false)}
                 (pin "1" (uuid ${quoteSExpression(randomUUID())}))
                 (instances (project ${quoteSExpression(projectName)} ${parentInstancePaths.map(p =>
                     `(path ${quoteSExpression(p)} (reference ${quoteSExpression(reference)}) (unit 1))`).join(' ')})))`;
@@ -1069,8 +1464,10 @@ export async function applyCircuitAssembly(
             for (const range of findLists(source, head).filter(r => !edits.some(e => e.start === r.start && e.end === r.end && !e.text))) {
                 const node = parseSExpression(range.text);
                 const prefix = head === 'global_label' ? 'global:' : `${head === 'label' ? 'local' : 'hier'}:${localContext.page.scope}:`;
-                const right = head === 'label' && /\(justify right bottom\)/.test(range.text);
-                labelRects.push(labelRect(prefix + atom(node[1]), position(node), Number(atom(findChild(node, 'at')?.[3]) ?? 0) + (right ? 180 : 0)));
+                const at = normalizeRotation(Number(atom(findChild(node, 'at')?.[3]) ?? 0));
+                // Older local labels were written at 0 with right justification for left-pointing text.
+                const right = head === 'label' && /\(justify right bottom\)/.test(range.text) && (at === 0 || at === 90);
+                labelRects.push(labelRect(prefix + atom(node[1]), position(node), at + (right ? 180 : 0)));
             }
         }
 
@@ -1088,7 +1485,7 @@ export async function applyCircuitAssembly(
             paper = pageSize(next);
             warn(`page enlarged to ${paper.x}x${paper.y} mm to fit the circuit`, 'schematic placement');
         }
-        const placement = placementOffset(
+        const placement: Placement = placementOffset(
             source,
             assembly,
             retained.filter((item) => !removedServices.has(item)),
@@ -1097,14 +1494,18 @@ export async function applyCircuitAssembly(
             paper,
         );
         if (placement.warning) warn(placement.warning, 'schematic placement');
+        placement.canon = serverCoordinateClusters(assembly);
         const serverShapePoints = new Map<string, Point>();
+        const serverShapeEnds = new Map<string, Point>();
         for (const edge of assembly.edges) {
             for (const section of edge.sections || []) {
                 if (section.incomingShape) {
                     serverShapePoints.set(section.incomingShape, serverPoint(section.startPoint, placement));
+                    serverShapeEnds.set(section.incomingShape, section.startPoint);
                 }
                 if (section.outgoingShape) {
                     serverShapePoints.set(section.outgoingShape, serverPoint(section.endPoint, placement));
+                    serverShapeEnds.set(section.outgoingShape, section.endPoint);
                 }
             }
         }
@@ -1115,7 +1516,7 @@ export async function applyCircuitAssembly(
         for (const component of input.components) {
             if (component.part_uuid) representativeDesignators.set(component.part_uuid, component.designator);
         }
-        const edgeLabels: { signal: string; point: Point; segments: RoutedSegment[] }[] = [];
+        const edgeLabels: { signal: string; point: Point; segments: RoutedSegment[]; port?: boolean }[] = [];
         for (const component of assembly.components) {
             if (component.part_uuid) representativeDesignators.set(component.part_uuid, component.designator);
         }
@@ -1135,10 +1536,36 @@ export async function applyCircuitAssembly(
             }
         }
         const objects: string[] = [];
+        const alignments: (AnchorAlignment & { designator: string; exact: boolean; insets: Record<'left' | 'right' | 'top' | 'bottom', number> })[] = [];
+        // Pins of symbols anchored from the EDA origin: their server edges get a straight lead to the virtual endpoint.
+        const exactShapes = new Set<string>();
+        const edaPins = new Map<string, Map<string, Point> | undefined>();
+        for (const partUuid of embeddedAssets.keys()) edaPins.set(partUuid, await edaSymbolPins(partUuid));
         const placed: PlacedComponent[] = [];
         const sheetLeads: RoutedSegment[] = [];
         const edgePins = new Map(existingPinPoints);
         const edgeSignals = new Map<string, string>();
+        // Net-name ports of the server: the label belongs on the end of the wire, so a short
+        // perpendicular dogleg to the port's flag point is dropped (see portTrims).
+        const portShapes = new Set<string>();
+        const portTrims = new Map<string, Point>();
+        // Where the backend put each net port and which way its flag points (used only as a hint for stubs).
+        const portPlaces = new Map<string, { point: Point; angle: number }>();
+        const portUse = new Map<string, number>();
+        // A port's lead may only be dropped where it hangs off a dead end: never at a bend that other
+        // edges of the net share (a bus corner), where the lead is the way to the port.
+        const vertexEdges = new Map<string, Set<string>>();
+        for (const [edgeIndex, edge] of assembly.edges.entries()) for (const section of edge.sections || []) {
+            for (const raw of [section.startPoint, ...(section.bendPoints || []), section.endPoint]) {
+                const key = pointKey(serverPoint(raw, placement));
+                vertexEdges.set(key, (vertexEdges.get(key) ?? new Set()).add(String(edgeIndex)));
+            }
+        }
+        for (const edge of assembly.edges) for (const section of edge.sections || []) {
+            for (const shape of [section.incomingShape, section.outgoingShape]) {
+                if (shape) portUse.set(shape, (portUse.get(shape) ?? 0) + 1);
+            }
+        }
 
         for (const component of input.components) {
             for (const pin of component.pins) {
@@ -1155,7 +1582,7 @@ export async function applyCircuitAssembly(
                     ? `${exact}_pin_${component.pins[0].pin_number}`
                     : undefined;
                 const shortAnchor = primaryPin ? serverShapePoints.get(primaryPin) : undefined;
-                const anchor = (component.part_uuid === 'GND'
+                let anchor = (component.part_uuid === 'GND'
                     || component.part_uuid === 'VCC'
                     || component.value === 'unknown_shortsym'
                     || component.designator.includes('|'))
@@ -1187,7 +1614,8 @@ export async function applyCircuitAssembly(
                     kind = 'port';
                     const signal = component.pins.find(p => p.signal_name)?.signal_name;
                     if (!signal) throw new Error(`port signal missing: ${exact}`);
-                    edgeLabels.push({ signal, point: anchor, segments: [] });
+                    edgeLabels.push({ signal, point: anchor, segments: [], port: true });
+                    if (labelClass(signal) === 'text') for (const pin of component.pins) portShapes.add(`${exact}_pin_${pin.pin_number}`);
                     for (const pin of component.pins) componentPins.set(String(pin.pin_number), anchor);
                 } else {
                     kind = 'real';
@@ -1195,6 +1623,54 @@ export async function applyCircuitAssembly(
                     const converted = realAssets.get(component.part_uuid) as ConvertedComponent | undefined;
                     const embedded = embeddedAssets.get(component.part_uuid);
                     if (!converted || !embedded) throw new Error(`component conversion missing: ${component.designator}`);
+                    // The EDA origin of the converted symbol goes to the backend's pos + center; the lead from each
+                    // pin to the backend's virtual endpoint is added when the edge is routed.
+                    const requested = new Set(component.pins.map((pin) => String(pin.pin_number)));
+                    const endpoints = new Map<string, Point>();
+                    for (const number of requested) {
+                        const end = serverShapeEnds.get(`${exact}_pin_${number}`);
+                        if (end) endpoints.set(number, end);
+                    }
+                    const symbolPins = [...uniquePins(embedded.pins).values()].filter((pin) => requested.has(pin.number));
+                    const eda = edaPins.get(component.part_uuid);
+                    const shift = eda ? symbolOriginShift([...uniquePins(embedded.pins).values()], eda) : undefined;
+                    let alignment: AnchorAlignment | undefined;
+                    if (shift) {
+                        // Pins off the 5-unit grid can land half a cell from their snapped endpoint: try the
+                        // neighbouring cells and keep the anchor with the fewest residuals.
+                        const base = originAnchor({ component, shift, rotation, mirror: Boolean(component.pos.mirror), placement });
+                        let check = checkLeads({ component, pins: symbolPins, anchor: base, rotation, mirror: Boolean(component.pos.mirror), endpoints, placement });
+                        anchor = base;
+                        if (check.residuals.length) {
+                            for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, -1], [1, -1], [-1, 1]]) {
+                                const candidate = { x: rounded(base.x + dx * GRID_MM), y: rounded(base.y + dy * GRID_MM) };
+                                const trial = checkLeads({ component, pins: symbolPins, anchor: candidate, rotation, mirror: Boolean(component.pos.mirror), endpoints, placement });
+                                if (trial.residuals.length < check.residuals.length) { check = trial; anchor = candidate; }
+                                if (!check.residuals.length) break;
+                            }
+                        }
+                        const inset = (name: 'left' | 'right' | 'top' | 'bottom') => (check.insets[name] ?? 2.54);
+                        alignments.push({
+                            designator: exact, anchor, padding: 0, matched: endpoints.size - check.residuals.length, total: endpoints.size,
+                            baselineMatched: 0, residuals: check.residuals, exact: true, insets: { left: inset('left'), right: inset('right'), top: inset('top'), bottom: inset('bottom') },
+                        });
+                        if (!check.residuals.length) for (const number of endpoints.keys()) exactShapes.add(`${exact}_pin_${number}`);
+                    } else {
+                        // No EDA symbol to compare with: infer the anchor from the backend's endpoints instead.
+                        alignment = alignSymbolAnchor({
+                            component,
+                            pins: symbolPins,
+                            endpoints,
+                            rotation,
+                            mirror: Boolean(component.pos.mirror),
+                            placement,
+                            pinCount: librarySymbolUnitPinCount(embedded.symbol, unitNumber(component)),
+                        });
+                        if (alignment) {
+                            anchor = alignment.anchor;
+                            alignments.push({ designator: exact, ...alignment, exact: false, insets: { left: alignment.padding * SERVER_UNIT_MM, right: alignment.padding * SERVER_UNIT_MM, top: alignment.padding * SERVER_UNIT_MM, bottom: alignment.padding * SERVER_UNIT_MM } });
+                        }
+                    }
                     const instance = parseSExpression(symbolInstance({
                         embedded,
                         component,
@@ -1267,6 +1743,9 @@ export async function applyCircuitAssembly(
             }
         }
 
+        if (process.env.KICAD_COPILOT_ALIGN_DEBUG) {
+            for (const item of alignments) console.error(`[align] ${item.designator} padding=${item.padding} matched=${item.matched}/${item.total} baseline=${item.baselineMatched} residuals=${JSON.stringify(item.residuals)}`);
+        }
         // Reference/value text and sheet captions also occupy drawing space.
         const captionRects: Rect[] = [];
         const propertyRects: Rect[] = [];
@@ -1294,7 +1773,17 @@ export async function applyCircuitAssembly(
         const usedShapes = new Set<string>();
         const generatedSegments: RoutedSegment[] = [...sheetLeads];
         const requestedJunctions: Point[] = [];
+        // A symbol whose converted pins mostly miss the backend's pin positions (a different body size)
+        // cannot use the server's routes: those pins get named connections instead of misplaced wires.
+        const misplacedPins = new Set<string>();
+        for (const item of alignments) {
+            // Any pin more than one cell off the backend's pin cannot use the server's route for it.
+            for (const residual of item.residuals) {
+                if (Math.abs(residual.dx) > 2.54 + 1e-6 || Math.abs(residual.dy) > 2.54 + 1e-6) misplacedPins.add(`${item.designator}_pin_${residual.pin}`);
+            }
+        }
         for (const edge of assembly.edges) {
+            if ([...edge.sources, ...edge.targets].some(shape => misplacedPins.has(shape))) continue;
             const edgeSignal = [...edge.sources, ...edge.targets].map(shape => edgeSignals.get(shape)).find(Boolean);
             const segmentStart = generatedSegments.length;
             let edgeApplied = false;
@@ -1331,7 +1820,34 @@ export async function applyCircuitAssembly(
                 const signal = (section.incomingShape && edgeSignals.get(section.incomingShape))
                     || (section.outgoingShape && edgeSignals.get(section.outgoingShape)) || edgeSignal;
                 try {
-                    const points = routedSectionPoints(section, start, end, placement);
+                    // Exact pins keep the backend's route as it is, with a straight lead from each real pin to the
+                    // backend's virtual endpoint; anything else is corrected to the real pin as before.
+                    const exactEnd = (shape: string | undefined, resolved: Point | undefined, server: Point) =>
+                        !shape || !resolved || exactShapes.has(shape) || pointKey(resolved) === pointKey(server);
+                    const exactRoute = exactEnd(section.incomingShape, resolvedStart, serverStart) && exactEnd(section.outgoingShape, resolvedEnd, serverEnd);
+                    let points = withoutGridHooks(exactRoute
+                        ? leadedSectionPoints(section, start, end, placement)
+                        : routedSectionPoints(section, start, end, placement));
+                    const trimPort = (shape: string | undefined, atStart: boolean) => {
+                        if (!shape || !portShapes.has(shape) || portUse.get(shape) !== 1 || points.length < 3) return false;
+                        const ordered = atStart ? [...points].reverse() : points;
+                        const [a, b, c] = ordered.slice(-3);
+                        const horizontalLeg = nearlyEqual(a.y, b.y), verticalLeg = nearlyEqual(a.x, b.x);
+                        const turns = (horizontalLeg && nearlyEqual(b.x, c.x)) || (verticalLeg && nearlyEqual(b.y, c.y));
+                        if (!turns || pointKey(a) === pointKey(b)) return false;
+                        if ((vertexEdges.get(pointKey(b))?.size ?? 0) > 1) return false;
+                        const kept = ordered.slice(0, -1);
+                        points = atStart ? kept.reverse() : kept;
+                        portTrims.set(pointKey(c), b);
+                        return true;
+                    };
+                    for (const [shape, atStart] of [[section.outgoingShape, false], [section.incomingShape, true]] as const) {
+                        if (!shape || !portShapes.has(shape) || points.length < 2) continue;
+                        const ordered = atStart ? [...points].reverse() : points;
+                        const anchor = ordered[ordered.length - 1];
+                        portPlaces.set(pointKey(anchor), { point: anchor, angle: segmentAngle(ordered[ordered.length - 2], anchor) });
+                    }
+                    if (!trimPort(section.outgoingShape, false)) trimPort(section.incomingShape, true);
                     for (let index = 1; index < points.length; index += 1) {
                         const segment = { start: points[index - 1], end: points[index], signal };
                         if (pointKey(segment.start) === pointKey(segment.end)) continue;
@@ -1361,6 +1877,19 @@ export async function applyCircuitAssembly(
             if (segment.signal && existingSignal === segment.signal) continue;
             if (perpendicularIntersection(segment, wire) || [segment.start, segment.end].some(p => pointTouchesWire(p, wire))
                 || [wire.start, wire.end].some(p => pointOnSegment(p, segment.start, segment.end))) unsafeSignals.add(segment.signal);
+        }
+        // Snapping can make two nets' routes touch, overlap or end on each other: a short. The smaller net
+        // loses its server route (its pins get named connections) rather than risk joining the nets.
+        const routeSize = new Map<string | undefined, number>();
+        for (const segment of generatedSegments) routeSize.set(segment.signal, (routeSize.get(segment.signal) ?? 0) + 1);
+        const shorting = generatedSegments.filter(segment => segment.signal && !sheetLeads.includes(segment));
+        for (let i = 0; i < shorting.length; i += 1) for (let j = i + 1; j < shorting.length; j += 1) {
+            const [left, right] = [shorting[i], shorting[j]];
+            if (left.signal === right.signal || unsafeSignals.has(left.signal) || unsafeSignals.has(right.signal)) continue;
+            const touches = collinearSegmentsOverlap(left, right)
+                || [left.start, left.end].some(point => pointOnSegment(point, right.start, right.end))
+                || [right.start, right.end].some(point => pointOnSegment(point, left.start, left.end));
+            if (touches) unsafeSignals.add((routeSize.get(left.signal) ?? 0) <= (routeSize.get(right.signal) ?? 0) ? left.signal : right.signal);
         }
         const unsafeMarkerPoints = new Set(namedMarkers.filter(m => unsafeSignals.has(m.signal)).map(m => pointKey(m.point)));
         for (let i = objects.length - 1; i >= 0; i--) {
@@ -1392,11 +1921,53 @@ export async function applyCircuitAssembly(
             }
         };
         namedMarkers.forEach(markNamedRoute);
-        const pinXs = [...edgePins.values()].map(p => p.x);
-        const centerX = (Math.min(...pinXs) + Math.max(...pinXs)) / 2;
+        // Labels of server-routed nets. Local labels sit on the wire like the EasyEDA wire-port labels
+        // (text over the wire, justified towards the pin); flag labels hang off a free wire end.
+        // Labels of one symbol side are aligned on a common column or row.
+        const pinInfoAt = (point: Point) => placed.some(c => c.kind === 'real' && [...c.pins.values()].some(pin => pointKey(pin) === pointKey(point)));
+        const placesBySignal = new Map<string, { point: Point; angle: number }[]>();
+        for (const item of edgeLabels) {
+            const place = item.port && isLocalName(item.signal) ? portPlaces.get(pointKey(item.point)) : undefined;
+            if (place) placesBySignal.set(item.signal, [...(placesBySignal.get(item.signal) ?? []), place]);
+            if (place && process.env.KICAD_COPILOT_PORT_DEBUG) console.error(`[port] ${item.signal} ${place.point.x} ${place.point.y} ${place.angle}`);
+        }
+        for (const label of edgeLabels) label.point = portTrims.get(pointKey(label.point)) ?? label.point;
+        // Routes that start at a pin are labelled for that pin (so one side's labels can share a column).
+        const pinLed = (label: (typeof edgeLabels)[number]) => Number(labelClass(label.signal) === 'text' && pinInfoAt(label.point));
+        edgeLabels.sort((a, b) => pinLed(b) - pinLed(a));
+        // Nets that reach a server port leave the local wire piece.
+        const portPoints = [...portTrims.keys(), ...edgeLabels.filter(item => item.segments.length === 0).map(item => pointKey(item.point))]
+            .map(key => { const [x, y] = key.split(',').map(Number); return { x, y }; })
+            .concat([...portTrims.values()]);
+        const insetsByDesignator = new Map(alignments.map(item => [item.designator, item.insets]));
+        const bodyRects = placed.filter(c => c.kind === 'real').map(c => {
+            const box = sheetBodies.get(c.source.designator) ?? translated({
+                left: c.source.pos.x * SERVER_UNIT_MM, right: (c.source.pos.x + c.source.pos.width) * SERVER_UNIT_MM,
+                top: c.source.pos.y * SERVER_UNIT_MM, bottom: (c.source.pos.y + c.source.pos.height) * SERVER_UNIT_MM,
+            }, placement.offset);
+            const inset = insetsByDesignator.get(c.source.designator);
+            // Only the symbol body counts: the reserved leads are free routing space.
+            return sheetBodies.has(c.source.designator) || !inset ? (sheetBodies.get(c.source.designator) ?? translated(box, { x: 0, y: 0 }, -2.54))
+                : { left: box.left + inset.left, right: box.right - inset.right, top: box.top + inset.top, bottom: box.bottom - inset.bottom };
+        });
+        const bodyOwners = placed.filter(c => c.kind === 'real').map(c => c.source.designator);
+        const pinInfo = new Map<string, { designator: string; angle: number }>();
+        for (const item of placed) {
+            if (item.kind !== 'real') continue;
+            for (const [number, point] of item.pins) {
+                pinInfo.set(pointKey(point), {
+                    designator: item.source.designator,
+                    angle: canonicalDirectionAngle(pinLabelAngles.get(`${item.source.designator}_pin_${number}`) ?? outwardLabelAngle(point, item.anchor)),
+                });
+            }
+        }
+        type LabelOption = { port?: boolean; point: Point; angle: number; rank: number; cost: number; axis: 'h' | 'v'; coord: number; stub?: RoutedSegment; unique?: string; join?: Point };
+        type PendingLabel = { label: (typeof edgeLabels)[number]; segments: RoutedSegment[]; owner: Point; elsewhere: boolean; singlePin: boolean };
+        const labelGroups = new Map<string, PendingLabel[]>();
+        const claimedRoutes = new Set<string>();
         for (const label of edgeLabels) {
             if (unsafeSignals.has(label.signal)) continue;
-            if (namedRoutes.has(routeKey(label.signal, label.point))) continue;
+            if (namedRoutes.has(routeKey(label.signal, label.point)) || claimedRoutes.has(routeKey(label.signal, label.point))) continue;
             const connected = new Set<string>();
             const pending = [routeKey(label.signal, label.point)];
             while (pending.length) {
@@ -1405,45 +1976,300 @@ export async function applyCircuitAssembly(
                 connected.add(key);
                 pending.push(...neighbors.get(key) ?? []);
             }
+            connected.forEach(key => claimedRoutes.add(key));
             const segments = normalizedSegments.filter(s => connected.has(routeKey(s.signal, s.start)));
-            const signal = parseSignal(label.signal);
-            const hierarchical = signal.kind === 'hier' && signal.sheet === localContext.page.scope;
-            const vertical = segments.filter(s => nearlyEqual(s.start.x, s.end.x))
-                .sort((a, b) => Math.abs(b.end.y - b.start.y) - Math.abs(a.end.y - a.start.y));
-            const horizontal = segments.filter(s => nearlyEqual(s.start.y, s.end.y))
-                .sort((a, b) => Math.abs(b.end.x - b.start.x) - Math.abs(a.end.x - a.start.x));
-            const verticalPoints = vertical.flatMap(segment => [.5, .33, .67].map(fraction => ({ x: segment.start.x,
-                y: snapped(segment.start.y + (segment.end.y - segment.start.y) * fraction) })));
-            const horizontalPoints = horizontal.map(segment => ({ x: snapped(Math.min(segment.start.x, segment.end.x)
-                + Math.min(GRID_MM, Math.abs(segment.end.x - segment.start.x) / 2)), y: segment.start.y }));
-            const candidates = [...(hierarchical ? [...verticalPoints, ...horizontalPoints] : [...horizontalPoints, ...verticalPoints]),
-                label.point, ...label.segments.flatMap(segment => [segment.start, segment.end,
-                    { x: snapped((segment.start.x + segment.end.x) / 2), y: snapped((segment.start.y + segment.end.y) / 2) }])];
-            const score = (point: Point) => {
-                const rect = labelRect(label.signal, point, hierarchical && point.x < centerX ? 180 : 0);
-                const bodies = placed.filter(c => c.kind === 'real').map(c => sheetBodies.get(c.source.designator) ?? translated({
-                    left: c.source.pos.x * SERVER_UNIT_MM, right: (c.source.pos.x + c.source.pos.width) * SERVER_UNIT_MM,
-                    top: c.source.pos.y * SERVER_UNIT_MM, bottom: (c.source.pos.y + c.source.pos.height) * SERVER_UNIT_MM,
-                }, placement.offset));
-                return [...labelRects, ...captionRects, ...bodies].filter(r => intersects(rect, r)).length
-                    + normalizedSegments.filter(s => intersects(rect, {
+            // A port whose edge was skipped has no wire: it is dropped, and its pin gets one standard stub.
+            if (label.port && !segments.some(s => pointOnSegment(label.point, s.start, s.end))) continue;
+            // The label is never omitted: it carries the net name, and the net may be used elsewhere
+            // (other pins, hierarchy, other sheets) where only the name connects it.
+            // The pin that owns the label: the route starts at it, or (for a server port) ends at it.
+            let owner = label.point;
+            if (labelClass(label.signal) === 'text' && !pinInfo.has(pointKey(owner))) {
+                const ends = new Map<string, Point>();
+                for (const segment of segments) for (const end of [segment.start, segment.end]) {
+                    if (pinInfo.has(pointKey(end))) ends.set(pointKey(end), end);
+                }
+                if (ends.size === 1) owner = [...ends.values()][0];
+            }
+            const ref = parseSignal(label.signal);
+            const carriers = [...new Map([...edgePins].filter(([shape]) => edgeSignals.get(shape) === label.signal)
+                .map(([, point]) => [pointKey(point), point])).values()];
+            const onRoute = (point: Point) => segments.some(s => pointOnSegment(point, s.start, s.end));
+            // The net appears elsewhere when it is not purely local to this wire group: another pin, a
+            // second label of the same name, or a scope that leaves the sheet.
+            const elsewhere = !(ref.kind === 'local' && ref.sheet === localContext.page.scope)
+                || localContext.page.labels.some(l => l.name === ref.name)
+                || carriers.some(point => !onRoute(point))
+                || portPoints.some(onRoute);
+            const routePins = new Set(segments.flatMap(s => [s.start, s.end]).filter(point => pinInfo.has(pointKey(point))).map(pointKey));
+            const singlePin = routePins.size === 1 && !segments.some(s => placed.some(c => c.kind === 'real' && c.source.designator !== (pinInfo.get([...routePins][0])?.designator)
+                && [...c.pins.values()].some(pin => pointOnSegment(pin, s.start, s.end))));
+            // A net named only here could go unlabelled in principle, but the tool verifies every pin's
+            // net name against the request, so it keeps its label (on its own stub).
+            const info = labelClass(label.signal) === 'text' ? pinInfo.get(pointKey(owner)) : undefined;
+            const key = info ? `${info.designator}\u0000${info.angle}` : `solo\u0000${labelGroups.size}`;
+            labelGroups.set(key, [...(labelGroups.get(key) ?? []), { label, segments, owner, elsewhere, singlePin }]);
+        }
+        // The backend's own port flags of local nets: the label belongs at the port's pin point, facing
+        // away from the wire that arrives there.
+        const isHorizontal = (s: RoutedSegment) => nearlyEqual(s.start.y, s.end.y);
+        const labelOptions = ({ label, segments, owner, elsewhere }: PendingLabel): LabelOption[] => {
+            const kind = labelClass(label.signal);
+            const ref = parseSignal(label.signal);
+            const local = kind === 'text' && (ref.kind === 'local' || (ref.kind === 'hier' && ref.sheet !== localContext.page.scope));
+            const degree = new Map<string, number>();
+            for (const s of segments) for (const p of [s.start, s.end]) degree.set(pointKey(p), (degree.get(pointKey(p)) ?? 0) + 1);
+            const pinKeys = new Set(physicalPinPoints.map(pointKey));
+            const free = (end: Point) => degree.get(pointKey(end)) === 1 && !pinKeys.has(pointKey(end));
+            const cost = (point: Point, angle: number, host?: RoutedSegment, stubFrom?: Point) => {
+                const rect = labelRect(label.signal, point, angle);
+                const inner = translated(rect, { x: 0, y: 0 }, -.25);
+                // Reference and value texts are placed afterwards around the labels (layoutSymbolFields), so only pin-number
+                // boxes count; the box of the label's own pin is where its wire ends, and text over that wire may reach it.
+                const ownPinBox = (r: Rect) => owner.x >= r.left - 1e-6 && owner.x <= r.right + 1e-6 && owner.y >= r.top - 1e-6 && owner.y <= r.bottom + 1e-6 && r.right - r.left < 4 && r.bottom - r.top < 4;
+                const ownerPart = pinInfo.get(pointKey(owner))?.designator;
+                // Text lying over the wire of its own pin may come close to that part's body.
+                const bodies = host ? bodyRects.filter((_, index) => bodyOwners[index] !== ownerPart) : bodyRects;
+                let total = [...labelRects, ...captionRects.filter(r => !ownPinBox(r) && !propertyRects.includes(r)), ...bodies].filter(r => intersects(inner, r)).length
+                    + normalizedSegments.filter(s => s !== host && intersects(rect, {
                         left: Math.min(s.start.x, s.end.x) - .1, right: Math.max(s.start.x, s.end.x) + .1,
                         top: Math.min(s.start.y, s.end.y) - .1, bottom: Math.max(s.start.y, s.end.y) + .1,
                     })).length;
+                if (stubFrom) {
+                    // The stub from the pin to the label must not cross another net's wire.
+                    const stub = { start: stubFrom, end: point };
+                    total += normalizedSegments.filter(s => s.signal !== label.signal
+                        && (perpendicularIntersection(stub, s) || collinearSegmentsOverlap(stub, s))).length;
+                }
+                if (host && local) {
+                    // Text over the wire must not run past a bend or a pin; past a free end is fine.
+                    const horizontalHost = isHorizontal(host);
+                    const [from, to] = horizontalHost ? [rect.left, rect.right] : [rect.top, rect.bottom];
+                    const lowEnd = (horizontalHost ? host.start.x < host.end.x : host.start.y < host.end.y) ? host.start : host.end;
+                    const highEnd = lowEnd === host.start ? host.end : host.start;
+                    const [low, high] = horizontalHost ? [lowEnd.x, highEnd.x] : [lowEnd.y, highEnd.y];
+                    if (from < low - .05 && !free(lowEnd)) total += 1;
+                    if (to > high + .05 && !free(highEnd)) total += 1;
+                    // Text facing a free end from an interior anchor would sit over the tail that is trimmed away.
+                    const facing = directionVector(angle);
+                    const facingEnd = horizontalHost ? (facing.x > 0 ? highEnd : lowEnd) : (facing.y > 0 ? highEnd : lowEnd);
+                    if (free(facingEnd) && pointKey(facingEnd) !== pointKey(point)) total += 1;
+                }
+                return total;
             };
-            const point = candidates.filter(point => !physicalPinPoints.some(pin => Math.hypot(pin.x - point.x, pin.y - point.y) < 2.54 - 1e-6))
-                .filter(point => !normalizedSegments.some(segment => segment.signal !== label.signal
-                && pointOnSegment(point, segment.start, segment.end))).sort((a, b) => score(a) - score(b))[0];
-            // A long label may not fit on any wire segment. Give the connected
-            // pin a short branch below, instead of printing over a component.
-            if (!point || score(point) > 0) continue;
-            objects.push(await namedLabel(label.signal, point, hierarchical && point.x < centerX ? 180 : 0));
-            markNamedRoute({ signal: label.signal, point });
+            const options: LabelOption[] = [];
+            const add = (point: Point, angle: number, rank: number, host?: RoutedSegment, stubFrom?: Point) => {
+                const normalized = canonicalDirectionAngle(angle);
+                options.push({
+                    point, angle: normalized, rank, cost: cost(point, normalized, host, stubFrom),
+                    axis: host && !isHorizontal(host) ? 'v' : 'h',
+                    coord: host && !isHorizontal(host) ? point.y : point.x,
+                });
+            };
+            const distance = (point: Point) => Math.abs(point.x - owner.x) + Math.abs(point.y - owner.y);
+            if (kind !== 'text') {
+                if (!label.port) {
+                    // A power net without a backend port: a glyph at a free wire end, else the pins get stubs.
+                    for (const segment of segments) for (const [end, otherEnd] of [[segment.start, segment.end], [segment.end, segment.start]] as const) {
+                        if (free(end)) add(end, segmentAngle(otherEnd, end), distance(end) / 100);
+                    }
+                    return options.sort((a, b) => a.cost - b.cost || a.rank - b.rank);
+                }
+                // Power symbols stay at the server's flag point; the glyph faces away from the wire.
+                const incident = segments.find(s => pointKey(s.start) === pointKey(label.point) || pointKey(s.end) === pointKey(label.point));
+                const other = incident && (pointKey(incident.start) === pointKey(label.point) ? incident.end : incident.start);
+                add(label.point, other ? segmentAngle(other, label.point) : 0, 0);
+                return options;
+            }
+            for (const segment of segments) {
+                const length = Math.hypot(segment.end.x - segment.start.x, segment.end.y - segment.start.y);
+                if (length < GRID_MM - 1e-6) continue;
+                const forward = segmentAngle(segment.start, segment.end);
+                const unit = directionVector(forward);
+                const atPin = pointKey(segment.start) === pointKey(owner) || pointKey(segment.end) === pointKey(owner);
+                const interior = (step: number) => ({
+                    x: snapped(segment.start.x + unit.x * step * GRID_MM),
+                    y: snapped(segment.start.y + unit.y * step * GRID_MM),
+                });
+                if (local) {
+                    if (atPin) {
+                        // EasyEDA wire-port label: anchored at the pin's own stub, at its free end, text running
+                        // back along the wire to the pin (a stub too short for the text flips it outwards).
+                        const [pinEnd, farEnd] = pointKey(segment.end) === pointKey(owner)
+                            ? [segment.end, segment.start] : [segment.start, segment.end];
+                        const away = segmentAngle(pinEnd, farEnd);
+                        if (free(farEnd)) {
+                            add(farEnd, away + 180, 0, segment, pinEnd);
+                            add(farEnd, away, 0.5, segment, pinEnd);
+                        }
+                    }
+                    // A net used elsewhere gets its own short stub branching off the wire (junction on the
+                    // main wire, label at the stub's free end), never text lying over the wire.
+                    const chars = Array.from(labelName(label.signal) ?? '').length;
+                    const minimum = portStubMinLength(chars);
+                    // The backend's port only gives the place: attach near it, facing its way when that side is free.
+                    const places = placesBySignal.get(label.signal) ?? [];
+                    const stubRank = (join: Point, side: number, reach: number) => places.length
+                        ? Math.min(...places.map(place => Math.hypot(join.x - place.point.x, join.y - place.point.y) / 10
+                            + (canonicalDirectionAngle(side) === place.angle ? 0 : 0.05))) + reach / 1000
+                        : reach / 100 + distance(join) / 200;
+                    for (let step = 1; step * GRID_MM < length - 1e-6; step += 1) {
+                        const join = interior(step);
+                        if (physicalPinPoints.some(pin => Math.hypot(pin.x - join.x, pin.y - join.y) < 2.54 - 1e-6)) continue;
+                        for (const side of [forward + 90, forward + 270]) {
+                            const vector = directionVector(side);
+                            for (const extra of [0, 2.54, 5.08]) {
+                                const reach = minimum + extra;
+                                const end = { x: snapped(join.x + vector.x * reach), y: snapped(join.y + vector.y * reach) };
+                                const stub = { start: join, end, signal: label.signal };
+                                const blocked = normalizedSegments.some(other => other !== segment
+                                    && (perpendicularIntersection(stub, other) || collinearSegmentsOverlap(stub, other) || pointOnSegment(end, other.start, other.end)))
+                                    || normalizedSegments.some(other => other !== segment && isHorizontal(other) === isHorizontal(stub)
+                                        && (isHorizontal(stub) ? Math.abs(other.start.y - stub.start.y) : Math.abs(other.start.x - stub.start.x)) < 2.54 - 1e-6
+                                        && collinearSegmentsOverlap(isHorizontal(stub)
+                                            ? { start: { x: stub.start.x, y: other.start.y }, end: { x: stub.end.x, y: other.start.y } }
+                                            : { start: { x: other.start.x, y: stub.start.y }, end: { x: other.start.x, y: stub.end.y } }, other))
+                                    || physicalPinPoints.some(pin => pointOnSegment(pin, join, end))
+                                    || bodyRects.some(rect => intersects(rect, { left: Math.min(join.x, end.x), right: Math.max(join.x, end.x), top: Math.min(join.y, end.y), bottom: Math.max(join.y, end.y) }));
+                                if (blocked) continue;
+                                const angle = canonicalDirectionAngle(segmentAngle(end, join));
+                                options.push({
+                                    point: end, angle, rank: (elsewhere ? 3 : 8) + stubRank(join, side, reach),
+                                    cost: cost(end, angle), axis: isHorizontal(stub) ? 'h' : 'v', coord: 0,
+                                    stub, join, unique: `branch${options.length}`,
+                                });
+                                break;
+                            }
+                        }
+                    }
+                    // Collinear stubs: continue a wire beyond one of its ends (a corner, a junction, or the free end
+                    // of the pin's own lead, which is lengthened until the text fits over it).
+                    for (const [vertex, back] of [[segment.start, segment.end], [segment.end, segment.start]] as const) {
+                        if (pinKeys.has(pointKey(vertex))) continue;
+                        const isFree = free(vertex);
+                        const lead = isFree && atPin;
+                        const outwards = segmentAngle(back, vertex);
+                        const vector = directionVector(outwards);
+                        const needed = lead ? Math.max(0, Math.ceil((chars * LOCAL_TEXT_CHAR_MM + GRID_MM - length) / GRID_MM) * GRID_MM) : minimum;
+                        if (lead && needed <= 0) continue;
+                        for (const extra of [0, 2.54, 5.08]) {
+                            const reach = needed + extra;
+                            const end = { x: snapped(vertex.x + vector.x * reach), y: snapped(vertex.y + vector.y * reach) };
+                            const stub = { start: vertex, end, signal: label.signal };
+                            const crossesAway = (other: RoutedSegment) => {
+                                const crossing = perpendicularIntersection(stub, other);
+                                return Boolean(crossing) && pointKey(crossing!) !== pointKey(vertex);
+                            };
+                            const blocked = normalizedSegments.some(other => other !== segment
+                                    && (collinearSegmentsOverlap(stub, other) || pointOnSegment(end, other.start, other.end) || crossesAway(other)))
+                                || physicalPinPoints.some(pin => pointOnSegment(pin, vertex, end))
+                                || bodyRects.some(rect => intersects(rect, { left: Math.min(vertex.x, end.x), right: Math.max(vertex.x, end.x), top: Math.min(vertex.y, end.y), bottom: Math.max(vertex.y, end.y) }));
+                            if (blocked) continue;
+                            const angle = canonicalDirectionAngle(segmentAngle(end, vertex));
+                            options.push({
+                                point: end, angle, rank: lead ? 0.3 + reach / 1000 : (elsewhere ? 2.7 : 7.7) + stubRank(vertex, outwards, reach),
+                                cost: cost(end, angle, lead ? segment : undefined), axis: isHorizontal(stub) ? 'h' : 'v', coord: 0,
+                                stub, join: vertex, unique: `line${options.length}`,
+                            });
+                            break;
+                        }
+                    }
+                    // A net wired locally and named nowhere else keeps its label on the wire itself (no stub);
+                    // otherwise this is only the last resort when no stub fits.
+                    for (let step = 1; step * GRID_MM < length - 1e-6; step += 1) {
+                        const point = interior(step);
+                        for (const angle of [forward, forward + 180]) add(point, angle, (elsewhere ? 100 : 1) + distance(point) / 100, segment);
+                    }
+                } else {
+                    // Flag labels hang off a free wire end, pointing away from the wire.
+                    for (const [end, away] of [[segment.start, forward + 180], [segment.end, forward]] as const) {
+                        if (free(end)) add(end, away, distance(end) / 100, undefined, atPin ? owner : undefined);
+                    }
+                    for (let step = 1; step * GRID_MM < length - 1e-6; step += 1) {
+                        const point = interior(step);
+                        for (const angle of [forward + 90, forward + 270]) add(point, angle, 2 + distance(point) / 100);
+                        // Anywhere on a dead-end tail: the wire beyond the flag is dropped, so flags of
+                        // one side can share a column whatever the server's flag positions were.
+                        for (const [angle, end] of [[forward, segment.end], [forward + 180, segment.start]] as const) {
+                            if (free(end) && !atPin) add(point, angle, 1.5 + distance(point) / 100, segment);
+                            else if (free(end) && atPin) add(point, angle, 0.2 + distance(point) / 100, segment, owner);
+                        }
+                    }
+                }
+            }
+            // Keep labels off pin numbers, and off any other net's wire.
+            // Close to a pin is allowed (one cell away) but ranked after anchors a clear 2.54 mm off.
+            const nearPin = (option: LabelOption) => physicalPinPoints.some(pin => Math.hypot(pin.x - option.point.x, pin.y - option.point.y) < 2.54 - 1e-6);
+            const result = options.filter(option => !physicalPinPoints.some(pin => Math.hypot(pin.x - option.point.x, pin.y - option.point.y) < GRID_MM - 1e-6)
+                && !normalizedSegments.some(s => s.signal !== label.signal && pointOnSegment(option.point, s.start, s.end)))
+                .map(option => nearPin(option) ? { ...option, rank: option.rank + 0.5 } : option);
+            return result.sort((a, b) => Number(a.rank >= 100) - Number(b.rank >= 100) || a.cost - b.cost || a.rank - b.rank);
+        };
+        const sideColumns = new Map<string, { axis: 'h' | 'v'; coord: number }>();
+        for (const [groupKey, group] of labelGroups) {
+            const members = group.map(item => ({ item, options: labelOptions(item) }));
+            let chosen: (LabelOption | undefined)[] | undefined;
+            const fromPort = (entry: (typeof members)[number]) => Boolean(entry.options[0]?.port && entry.options[0].cost === 0);
+            const aligned = members.filter(entry => !fromPort(entry));
+            if (aligned.length > 1 && aligned.every(entry => entry.options.length)) {
+                // One column (x) for labels on horizontal stubs, one row (y) for labels on vertical stubs.
+                // Labels that sit at the backend's own port are fixed and take no part.
+                const keyOf = (option: LabelOption) => option.unique ?? `${option.axis}\u0000${rounded(option.coord)}`;
+                const shared = aligned.map(entry => new Map(entry.options.filter(option => option.cost === 0)
+                    .reverse().map(option => [keyOf(option), option] as const)));
+                const common = [...shared[0].keys()].filter(key => shared.every(map => map.has(key)))
+                    .map(key => ({ key, rank: shared.reduce((sum, map) => sum + map.get(key)!.rank, 0) }))
+                    .sort((a, b) => a.rank - b.rank)[0];
+                if (common) chosen = members.map(entry => {
+                    const position = aligned.indexOf(entry);
+                    return position < 0 ? undefined : shared[position].get(common.key);
+                });
+            }
+            let stubPlaced = false;
+            for (const [index, entry] of members.entries()) {
+                // A stub placed earlier in this side may now block this member's precomputed options.
+                if (stubPlaced) entry.options = labelOptions(entry.item);
+                const option = (stubPlaced ? undefined : chosen?.[index]) ?? entry.options[0];
+                if (process.env.KICAD_COPILOT_ALIGN_DEBUG) {
+                    console.error(`[label] ${entry.item.label.signal} options=${entry.options.length} best=${option ? `${option.point.x},${option.point.y}@${option.angle} cost=${option.cost}` : 'none'} segs=${entry.item.segments.length}`);
+                    if (process.env.KICAD_COPILOT_OPT_DEBUG && entry.item.label.signal.includes(process.env.KICAD_COPILOT_OPT_DEBUG)) console.error(JSON.stringify(entry.options.slice(0, 8).map(o => [o.point.x, o.point.y, o.angle, o.rank, o.cost, Boolean(o.stub)])));
+                }
+                const { label } = entry.item;
+                if ((!option || option.cost > 0) && entry.item.singlePin && labelClass(label.signal) === 'text') {
+                    // No clean spot on the server's route to a lone pin: drop it and let the pin get an own
+                    // stub from the connection planner, which avoids wires and other labels.
+                    for (const segment of entry.item.segments) {
+                        const forward = `(xy ${segment.start.x} ${segment.start.y}) (xy ${segment.end.x} ${segment.end.y})`;
+                        const backward = `(xy ${segment.end.x} ${segment.end.y}) (xy ${segment.start.x} ${segment.start.y})`;
+                        const at = objects.findIndex(text => text.startsWith('(wire') && (text.includes(forward) || text.includes(backward)));
+                        if (at >= 0) objects.splice(at, 1);
+                        const known = normalizedSegments.indexOf(segment);
+                        if (known >= 0) normalizedSegments.splice(known, 1);
+                    }
+                    continue;
+                }
+                if (!option) continue;
+                if (option.stub) {
+                    stubPlaced = true;
+                    objects.push(wireSegment(option.stub.start, option.stub.end));
+                    normalizedSegments.push(option.stub);
+                    const a = routeKey(option.stub.signal, option.stub.start), b = routeKey(option.stub.signal, option.stub.end);
+                    neighbors.set(a, (neighbors.get(a) ?? new Set()).add(b));
+                    neighbors.set(b, (neighbors.get(b) ?? new Set()).add(a));
+                    markNamedRoute({ signal: label.signal, point: option.join! });
+                    requestedJunctions.push(option.join!);
+                }
+                objects.push(await namedLabel(label.signal, option.point, option.angle));
+                markNamedRoute({ signal: label.signal, point: option.point });
+                if (!groupKey.startsWith('solo') && option.cost === 0 && !option.stub) sideColumns.set(groupKey, { axis: option.axis, coord: option.coord });
+            }
         }
 
         const addedJunctions = new Set<string>();
         for (const point of [...requestedJunctions, ...calculatedJunctions(normalizedSegments)]) {
             if (wireDirectionsAtPoint(point, normalizedSegments) < 3) continue;
+            // Never join two different nets: a junction where a foreign wire crosses would short them.
+            if (new Set(normalizedSegments.filter(segment => pointOnSegment(point, segment.start, segment.end)).map(segment => segment.signal)).size > 1) continue;
             const key = pointKey(point);
             if (addedJunctions.has(key)) continue;
             addedJunctions.add(key);
@@ -1522,13 +2348,7 @@ export async function applyCircuitAssembly(
             pendingConnections.push({ designator, pinNumber, signal });
             return true;
         };
-        const addNamedConnection = async (
-            designator: string,
-            pinNumber: string | number,
-            signal: string,
-            preferLabel: boolean,
-        ) => {
-            preferLabel = true;
+        const resolveConnection = (designator: string, pinNumber: string | number) => {
             const base = baseDesignator(designator);
             const shape = `${base}_pin_${pinNumber}`;
             const exactShape = `${designator}_pin_${pinNumber}`;
@@ -1537,135 +2357,261 @@ export async function applyCircuitAssembly(
             if (!pin) throw new Error(`pin not found: ${shape}`);
             const owner = pinOwners.get(resolvedShape) || ownerAnchors.get(base) || pin;
             const ownerPinPoints = ownerPins.get(designator) || ownerPins.get(base) || [];
-            const primaryAngle = pinLabelAngles.get(resolvedShape) ?? outwardLabelAngle(pin, owner);
-            const variants = preferLabel ? [false, true] : [true, false];
-            let selected: {
-                segments: RoutedSegment[];
-                terminal: Point;
-                terminalAngle: number;
-                port: boolean;
-            } | undefined;
-            let labelScore = Infinity;
-
-            const angles = preferLabel
-                ? directionAngles(primaryAngle, ownerPinPoints.length || 10)
-                : portDirectionAngles();
-            search: for (const angle of angles) {
+            const primaryAngle = canonicalDirectionAngle(pinLabelAngles.get(resolvedShape) ?? outwardLabelAngle(pin, owner));
+            // Pins of one symbol side share a stub length so their labels line up in a column.
+            return { pin, owner, ownerPinPoints, primaryAngle, group: `${designator}\u0000${primaryAngle}` };
+        };
+        const groupStubLengths = new Map<string, number>();
+        const rememberGroupLength = (designator: string, pinNumber: string | number, signal: string) => {
+            if (labelClass(signal) !== 'text') return;
+            try {
+                const { group } = resolveConnection(designator, pinNumber);
+                const length = portStubMinLength(Array.from(labelName(signal) ?? '').length);
+                groupStubLengths.set(group, Math.max(groupStubLengths.get(group) ?? 0, length));
+            } catch { /* Placement reports the missing pin. */ }
+        };
+        type PlannedConnection = { segments: RoutedSegment[]; terminal: Point; terminalAngle: number; label: { point: Point; angle: number } };
+        // A local label lies on its own stub: anchored at the free end, text running back along the wire
+        // to the pin (EasyEDA wirePortLabel). A stub too short for the text flips it outwards.
+        const stubLabel = (signal: string, from: Point, terminal: Point, terminalAngle: number) => {
+            const ref = parseSignal(signal);
+            const local = labelClass(signal) === 'text'
+                && (ref.kind === 'local' || (ref.kind === 'hier' && ref.sheet !== localContext.page.scope));
+            const length = Math.hypot(terminal.x - from.x, terminal.y - from.y);
+            const chars = Array.from(labelName(signal) ?? '').length;
+            if (!local || length < chars * LOCAL_TEXT_CHAR_MM + GRID_MM - 1e-6) return { point: terminal, angle: terminalAngle };
+            return { point: terminal, angle: normalizeRotation(segmentAngle(from, terminal) + 180) };
+        };
+        const forcedLengths = new Map<string, number>();
+        const forcedLevels = new Map<string, number[]>();
+        // Planning has no side effects: callers pass the obstacles and terminals to respect.
+        const planConnection = (
+            designator: string,
+            pinNumber: string | number,
+            signal: string,
+            preferReadableLengths: boolean,
+            obstacles: RoutedSegment[],
+            terminals: Point[],
+            boxes: Rect[] = labelRects,
+        ): PlannedConnection | undefined => {
+            const { pin, owner, ownerPinPoints, primaryAngle, group } = resolveConnection(designator, pinNumber);
+            const kind = labelClass(signal);
+            const forced = forcedLengths.get(group);
+            const preferred = groupStubLengths.get(group);
+            const textChars = Array.from(labelName(signal) ?? '').length;
+            const straightLengths = !preferReadableLengths ? [...CONNECTION_LENGTHS_MM]
+                : kind === 'text' ? portStubLengths(textChars, preferred)
+                    : [...new Set([...(preferred ? [preferred] : []), ...CONNECTION_LENGTHS_MM])];
+            const angles = directionAngles(primaryAngle, ownerPinPoints.length || 10).filter(angle => {
+                if (ownerPinPoints.length >= 3) return true;
                 const vector = directionVector(angle);
-                const ownerVector = {
-                    x: owner.x - pin.x,
-                    y: owner.y - pin.y,
-                };
-                if (vector.x * ownerVector.x + vector.y * ownerVector.y > 1e-6) {
-                    continue;
+                // Two-pin parts may turn sideways but never back into the part.
+                return vector.x * (owner.x - pin.x) + vector.y * (owner.y - pin.y) <= 1e-6;
+            });
+            const sheetBody = sheetBodies.get(designator);
+            const otherPins = allPinPoints.filter((point) => pointKey(point) !== pointKey(pin));
+            const segmentRect = (s: RoutedSegment): Rect => ({ left: Math.min(s.start.x, s.end.x), right: Math.max(s.start.x, s.end.x),
+                top: Math.min(s.start.y, s.end.y), bottom: Math.max(s.start.y, s.end.y) });
+            // Power glyphs and their stems are never crossed or covered, at any level but the emergency one.
+            const glyphAnchors = new Set(namedMarkers.filter(m => labelClass(m.signal) !== 'text').map(m => pointKey(m.point)));
+            const stems = obstacles.filter(o => o.signal && o.signal !== signal && labelClass(o.signal) !== 'text'
+                && (glyphAnchors.has(pointKey(o.start)) || glyphAnchors.has(pointKey(o.end))));
+            const attempt = (points: Point[], terminalAngle: number, level: number): PlannedConnection | undefined => {
+                const strict = level >= 1;
+                const terminal = points[points.length - 1];
+                if (physicalPinPoints.some(other => Math.hypot(other.x - terminal.x, other.y - terminal.y) < 2.54 - 1e-6)) return undefined;
+                if (points.some((point) => point.x < 0 || point.y < 0 || point.x > paper.x || point.y > paper.y)) return undefined;
+                const label = stubLabel(signal, points[points.length - 2], terminal, terminalAngle);
+                if (strict) {
+                    const text = labelRect(signal, label.point, label.angle);
+                    if (text.left < 5 || text.top < 5 || text.right > paper.x - 5 || text.bottom > paper.y - 5) return undefined;
+                    // A power glyph and its value text must stay clear of wires, and wires of glyphs.
+                    if (kind !== 'text' && obstacles.some((obstacle) => intersects(text, segmentRect(obstacle)))) return undefined;
+                    // Label text must stay clear of other labels (a small tolerance for the glyph margins).
+                    if (kind === 'text' && boxes.some(box => intersects(translated(text, { x: 0, y: 0 }, -.25), box))) return undefined;
+                    // Label text must not sit on another net's wire either.
+                    if (kind === 'text' && obstacles.some((obstacle) => obstacle.signal !== signal && intersects(text, segmentRect(obstacle)))) return undefined;
                 }
-                for (const port of variants) {
-                    const lengths = preferLabel
-                        ? [...CONNECTION_LENGTHS_MM, 0]
-                        : [...CONNECTION_LENGTHS_MM];
-                    if (port) lengths.sort((a, b) => a - b);
-                    for (const length of lengths) {
-                        const elbow = {
-                            x: snapped(pin.x + vector.x * length),
-                            y: snapped(pin.y + vector.y * length),
-                        };
-                        const offsets = port ? PORT_OFFSET_LENGTHS_MM.flatMap(length => [-length / 2, length / 2]) : [0];
-                        const sheetBody = sheetBodies.get(designator);
-                        if (port && sheetBody) {
-                            // Fan bent leads outside the pin rows before using the
-                            // gaps between ports, leaving straight exits available.
+                const segments = points.slice(1).flatMap((point, index): RoutedSegment[] => (
+                    pointKey(points[index]) === pointKey(point) ? [] : [{ start: points[index], end: point, signal }]
+                ));
+                if (!segments.length) return undefined;
+                if (level > -9) {
+                    const text = labelRect(signal, label.point, label.angle);
+                    if (powerGlyphRects.some(glyph => intersects(glyph, text) || segments.some(s => intersects(glyph, segmentRect(s))))) return undefined;
+                    if (stems.some(stem => intersects(text, segmentRect(stem)) || segments.some(s => perpendicularIntersection(s, stem) || collinearSegmentsOverlap(s, stem)))) return undefined;
+                }
+                // Collisions only: another pin or terminal on the wire, a foreign net, a body.
+                if (otherPins.some((point) => segments.some((segment) => pointOnSegment(point, segment.start, segment.end)))) return undefined;
+                if (terminals.some((point) => segments.some((segment) => pointOnSegment(point, segment.start, segment.end)))) return undefined;
+                if (obstacles.some((obstacle) => obstacle.signal !== signal
+                    && segments.some((segment) => segmentsConflict(segment, obstacle)))) return undefined;
+                if (obstacles.some((obstacle) => pointOnSegment(terminal, obstacle.start, obstacle.end))) return undefined;
+                if (strict && segments.some(s => powerGlyphRects.some(glyph => intersects(glyph, segmentRect(s))))) return undefined;
+                // A clean stub never crosses another net's wire; crossing is a last resort.
+                if (level >= 2 && obstacles.some(obstacle => obstacle.signal !== signal
+                    && segments.some(segment => perpendicularIntersection(segment, obstacle)))) return undefined;
+                if (level >= 0 && segments.some(s => labelObstacles.some(r => r.owner !== designator && intersects(segmentRect(s), r)))) return undefined;
+                return { segments, terminal, terminalAngle, label };
+            };
+            if (forced !== undefined) {
+                // The side's column is fixed: only the straight stub of exactly that length qualifies.
+                for (const level of forcedLevels.get(group) ?? [2, 1]) for (const angle of angles) {
+                    const vector = directionVector(angle);
+                    const terminal = { x: snapped(pin.x + vector.x * forced), y: snapped(pin.y + vector.y * forced) };
+                    const planned = attempt([pin, terminal], angle, level);
+                    if (planned) return planned;
+                }
+                return undefined;
+            }
+            // A stub never crosses another net's wire when a clean alternative exists: a clean detour
+            // beats a crossing straight stub. Very long stubs are the legacy last resort only.
+            for (const [level, detour] of [[2, false], [2, true], [1, false], [1, true], [0, false], [0, true], [-1, false], [-1, true], [-2, false], [-9, false], [-9, true]] as const) {
+                if (!detour) for (const angle of angles) {
+                    const vector = directionVector(angle);
+                    for (const length of straightLengths.filter(value => level <= -2 || value <= 40.64 + 1e-6)) {
+                        const terminal = { x: snapped(pin.x + vector.x * length), y: snapped(pin.y + vector.y * length) };
+                        const planned = attempt([pin, terminal], angle, level);
+                        if (planned) return planned;
+                    }
+                }
+                // Port offset: a second leg beside the stub, only when no straight stub is free.
+                if (detour) for (const angle of angles) {
+                    const vector = directionVector(angle);
+                    for (const length of CONNECTION_LENGTHS_MM) {
+                        const elbow = { x: snapped(pin.x + vector.x * length), y: snapped(pin.y + vector.y * length) };
+                        const offsets = PORT_OFFSET_LENGTHS_MM.flatMap(step => [-step / 2, step / 2]);
+                        if (sheetBody) {
+                            // Fan bent leads outside the pin rows before using the gaps between ports.
                             const outside = (offset: number) => vector.x !== 0
                                 ? elbow.y + offset < sheetBody.top - GRID_MM || elbow.y + offset > sheetBody.bottom + GRID_MM
                                 : elbow.x + offset < sheetBody.left - GRID_MM || elbow.x + offset > sheetBody.right + GRID_MM;
                             offsets.sort((a, b) => Number(outside(b)) - Number(outside(a)));
                         }
                         for (const offset of offsets) {
-                            for (const extension of port ? [0, 5.08, 10.16, 20.32] : [0]) {
+                            for (const extension of [0, 5.08, 10.16, 20.32]) {
                                 const turn = {
                                     x: snapped(elbow.x + (vector.y !== 0 ? offset : 0)),
                                     y: snapped(elbow.y + (vector.x !== 0 ? offset : 0)),
                                 };
                                 const terminal = { x: snapped(turn.x + vector.x * extension), y: snapped(turn.y + vector.y * extension) };
-                                if (physicalPinPoints.some(pin => Math.hypot(pin.x - terminal.x, pin.y - terminal.y) < 2.54 - 1e-6)) continue;
-                                const points = [pin, elbow, turn, terminal];
-                                if (points.some((point) => point.x < 0 || point.y < 0
-                                    || point.x > paper.x || point.y > paper.y)) continue;
-                                const segments = points.slice(1).flatMap((point, index): RoutedSegment[] => (
-                                    pointKey(points[index]) === pointKey(point)
-                                        ? []
-                                        : [{ start: points[index], end: point, signal }]
-                                ));
-
-                                const otherPins = allPinPoints.filter((point) => pointKey(point) !== pointKey(pin));
-                                if (otherPins.some((point) => segments.some((segment) => (
-                                    pointOnSegment(point, segment.start, segment.end)
-                                )))) continue;
-                                if (connectionTerminals.some((point) => segments.some((segment) => (
-                                    pointOnSegment(point, segment.start, segment.end)
-                                )))) continue;
-                                if (routingObstacles.some((obstacle) => {
-                                    if (obstacle.signal === signal) return false;
-                                    return segments.some((segment) => segmentsConflict(segment, obstacle));
-                                })) continue;
-                                if (segments.length && routingObstacles.some((obstacle) => (
-                                    pointOnSegment(terminal, obstacle.start, obstacle.end)
-                                ))) continue;
-                                const segmentRect = (s: RoutedSegment): Rect => ({ left: Math.min(s.start.x, s.end.x), right: Math.max(s.start.x, s.end.x),
-                                    top: Math.min(s.start.y, s.end.y), bottom: Math.max(s.start.y, s.end.y) });
-                                const crossedLabels = segments.reduce((n, s) => n + [...labelRects, ...propertyRects]
-                                    .filter(r => intersects(segmentRect(s), r)).length, 0);
-                                if (segments.some(s => labelObstacles.some(r => r.owner !== designator
-                                    && intersects(segmentRect(s), r)))) continue;
-
-                                const preferred = port && !extension ? (vector.x !== 0 ? (offset < 0 ? 90 : 270) : (offset < 0 ? 180 : 0)) : angle;
-                                const ref = parseSignal(signal);
-                                const horizontalFirst = ref.kind === 'hier' && ref.sheet === localContext.page.scope ? [angle === 180 ? 180 : 0, angle === 180 ? 0 : 180] : [];
-                                const labelAngles = [...new Set([...horizontalFirst, preferred, normalizeRotation(preferred + 90), normalizeRotation(preferred - 90)])].filter(candidate => {
-                                    const text = labelRect(signal, terminal, candidate);
-                                    return text.left >= 10 && text.top >= 10 && text.right <= paper.x - 10 && text.bottom <= paper.y - 10;
-                                });
-                                const overlaps = (candidate: number) => {
-                                    const text = labelRect(signal, terminal, candidate);
-                                    const inPinRows = port && sheetBody && (vector.x !== 0
-                                        ? terminal.y >= sheetBody.top - GRID_MM && terminal.y <= sheetBody.bottom + GRID_MM
-                                        : terminal.x >= sheetBody.left - GRID_MM && terminal.x <= sheetBody.right + GRID_MM);
-                                    return labelObstacles.filter(rect => intersects(text, rect)).length * 1000
-                                        + labelRects.filter(rect => intersects(text, rect)).length * 100
-                                        + crossedLabels * 10
-                                        + routingObstacles.filter(s => intersects(text, segmentRect(s))).length * 5
-                                        + segments.filter(s => intersects(text, segmentRect(s))).length * 5
-                                        + captionRects.filter(rect => intersects(text, rect)).length + (inPinRows ? .01 : 0);
-                                };
-                                const terminalAngle = labelAngles.sort((a, b) => overlaps(a) - overlaps(b))[0];
-                                if (terminalAngle === undefined) continue;
-                                if (overlaps(terminalAngle) >= labelScore) continue;
-
-                                selected = {
-                                    segments,
-                                    terminal,
-                                    terminalAngle,
-                                    port,
-                                };
-                                labelScore = overlaps(terminalAngle);
-                                if (!labelScore) break search;
+                                const terminalAngle = extension ? angle
+                                    : vector.x !== 0 ? (offset < 0 ? 90 : 270) : (offset < 0 ? 180 : 0);
+                                const planned = attempt([pin, elbow, turn, terminal], terminalAngle, level);
+                                if (planned) return planned;
                             }
                         }
                     }
                 }
             }
-
-            if (!selected) {
-                throw new Error(`no free connection path: ${designator}.${pinNumber} (${signal})`);
-            }
-            if (labelScore >= 1) warn(`limited space around label ${signal}`, `${designator}.${pinNumber}`);
-            removeNoConnectAt(pin);
-            for (const segment of selected.segments) {
+            return undefined;
+        };
+        const commitConnection = async (
+            designator: string,
+            pinNumber: string | number,
+            signal: string,
+            planned: PlannedConnection,
+        ) => {
+            removeNoConnectAt(resolveConnection(designator, pinNumber).pin);
+            for (const segment of planned.segments) {
                 objects.push(wireSegment(segment.start, segment.end));
                 routingObstacles.push(segment);
             }
-            connectionTerminals.push(selected.terminal);
-
-            objects.push(await namedLabel(signal, selected.terminal, selected.terminalAngle));
+            connectionTerminals.push(planned.label.point);
+            objects.push(await namedLabel(signal, planned.label.point, planned.label.angle));
+        };
+        const noPath = (designator: string, pinNumber: string | number, signal: string) =>
+            new Error(`no free connection path: ${designator}.${pinNumber} (${signal})`);
+        const addNamedConnection = async (
+            designator: string,
+            pinNumber: string | number,
+            signal: string,
+            _preferLabel: boolean,
+        ) => {
+            rememberGroupLength(designator, pinNumber, signal);
+            const planned = planConnection(designator, pinNumber, signal, true, routingObstacles, connectionTerminals)
+                ?? planConnection(designator, pinNumber, signal, false, routingObstacles, connectionTerminals);
+            if (!planned) throw noPath(designator, pinNumber, signal);
+            await commitConnection(designator, pinNumber, signal, planned);
+        };
+        const addPendingConnections = async () => {
+            for (const connection of pendingConnections) {
+                rememberGroupLength(connection.designator, connection.pinNumber, connection.signal);
+            }
+            // Plan the whole batch first; if any net fails, retry with the plain legacy
+            // lengths so one long stub cannot block a neighbour.
+            const planBatch = (preferReadableLengths: boolean) => {
+                const obstacles = [...routingObstacles];
+                const terminals = [...connectionTerminals];
+                const boxes = [...labelRects];
+                return pendingConnections.map((connection) => {
+                    try {
+                        const planned = planConnection(connection.designator, connection.pinNumber, connection.signal,
+                            preferReadableLengths, obstacles, terminals, boxes);
+                        if (planned) {
+                            obstacles.push(...planned.segments);
+                            terminals.push(planned.terminal);
+                            boxes.push(labelRect(connection.signal, planned.label.point, planned.label.angle));
+                        }
+                        return planned;
+                    } catch { return undefined; }
+                });
+            };
+            let readable = true;
+            let plans = planBatch(true);
+            if (plans.some(planned => !planned)) { readable = false; plans = planBatch(false); }
+            // Labels of one symbol side, whatever their kind, end on one column: find the shortest common
+            // stub length at which every member of the side still routes (and meets the post-pass column).
+            const sides = new Map<string, number[]>();
+            pendingConnections.forEach((connection, index) => {
+                if (labelClass(connection.signal) !== 'text') return;
+                try {
+                    const { group } = resolveConnection(connection.designator, connection.pinNumber);
+                    sides.set(group, [...(sides.get(group) ?? []), index]);
+                } catch { /* reported when the connection is committed */ }
+            });
+            const stubLength = (plan: PlannedConnection) => Math.hypot(plan.terminal.x - plan.segments[0].start.x, plan.terminal.y - plan.segments[0].start.y);
+            for (const [group, indexes] of sides) {
+                const { pin } = resolveConnection(pendingConnections[indexes[0]].designator, pendingConnections[indexes[0]].pinNumber);
+                const column = sideColumns.get(group);
+                if (process.env.KICAD_COPILOT_ALIGN_DEBUG) console.error(`[side] ${JSON.stringify(group)} column=${JSON.stringify(column)} keys=${JSON.stringify([...sideColumns.keys()])}`);
+                // A column shorter than the side's longest label text would flip that text off its wire.
+                const columnWanted = column ? rounded(Math.abs(column.coord - (column.axis === 'h' ? pin.x : pin.y))) : undefined;
+                const columnLength = columnWanted !== undefined && columnWanted >= (groupStubLengths.get(group) ?? 0) - 1e-6 ? columnWanted : undefined;
+                const uniform = (list: (PlannedConnection | undefined)[]) => {
+                    if (indexes.some(index => !list[index] || list[index]!.segments.length !== 1)) return false;
+                    const lengths = new Set(indexes.map(index => rounded(stubLength(list[index]!))));
+                    return lengths.size === 1 && (columnLength === undefined || lengths.has(columnLength));
+                };
+                if (uniform(plans)) continue;
+                const chars = Math.max(...indexes.map(index => Array.from(labelName(pendingConnections[index].signal) ?? '').length));
+                const candidates = [...new Set([...(columnLength ? [columnLength] : []), ...portStubLengths(chars, groupStubLengths.get(group))])];
+                // Prefer a length whose labels stay clear of wires; accept overlaps only when none does.
+                let settled = false;
+                for (const levels of [[2, 1], [2, 1, 0]]) {
+                    forcedLevels.set(group, levels);
+                    for (const length of candidates) {
+                        forcedLengths.set(group, length);
+                        const trial = planBatch(readable);
+                        if (process.env.KICAD_COPILOT_ALIGN_DEBUG) console.error(`[column] ${group.replace('\u0000', '/')} length=${length} levels=${levels.join('')} planned=${indexes.filter(index => trial[index]).length}/${indexes.length} column=${columnLength ?? '-'}`);
+                        if (indexes.every(index => trial[index]) && trial.filter(Boolean).length >= plans.filter(Boolean).length) { plans = trial; settled = true; break; }
+                        forcedLengths.delete(group);
+                    }
+                    if (settled) break;
+                }
+            }
+            for (const [index, connection] of pendingConnections.entries()) {
+                try {
+                    const planned = plans[index];
+                    if (!planned) throw noPath(connection.designator, connection.pinNumber, connection.signal);
+                    await commitConnection(connection.designator, connection.pinNumber, connection.signal, planned);
+                } catch (error) {
+                    report(
+                        error,
+                        `connection skipped (${connection.designator}.${connection.pinNumber}, ${connection.signal})`,
+                    );
+                }
+            }
         };
 
         const retainedCircuit = readPage(applySourceEdits(source, edits), path, localContext.rootPath, localContext.assets).circuit;
@@ -1703,21 +2649,7 @@ export async function applyCircuitAssembly(
             }
         }
 
-        for (const connection of pendingConnections) {
-            try {
-                await addNamedConnection(
-                    connection.designator,
-                    connection.pinNumber,
-                    connection.signal,
-                    true,
-                );
-            } catch (error) {
-                report(
-                    error,
-                    `connection skipped (${connection.designator}.${connection.pinNumber}, ${connection.signal})`,
-                );
-            }
-        }
+        await addPendingConnections();
 
         // Keep native net aliases when their old wire branch was removed. Attach
         // them to a surviving pin, without changing the label's scope or text.
@@ -1823,6 +2755,7 @@ export async function applyCircuitAssembly(
             ...findLists(candidate, 'sheet').flatMap(range => children(parseSExpression(range.text), 'pin').map(pin => position(pin))),
             ...retained.filter(c => !removedServices.has(c)).flatMap(c => [...c.pins.values()]),
             ...namedMarkers.map(m => m.point),
+            ...requestedJunctions,
             ...['label', 'global_label', 'hierarchical_label'].flatMap(head => findLists(candidate, head)
                 .map(rangeAtPoint).filter((p): p is Point => Boolean(p))),
             ...wirePlan.retained.flatMap(w => [w.start, w.end]),

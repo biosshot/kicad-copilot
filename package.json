@@ -47,6 +47,8 @@
     "test:operations": "node scripts/test-local-layout-operation.mjs",
     "test:local-backend": "npm run build && node dist-tests/test-local-backend.js",
     "test:ground-layout": "npm run build && node dist-tests/test-ground-layout.js",
+    "test:label-layout": "npm run build && node dist-tests/test-label-layout.js",
+    "test:symbol-alignment": "npm run build && node dist-tests/test-symbol-alignment.js",
     "test:unit": "node dist-tests/test-footprint-spec.js && node dist-tests/test-analysis.js && npm run test:cli-sessions && npm run test:operations",
     "test:native": "node scripts/run-native-tests.mjs",
     "build:skill": "npm run build && node scripts/build-skill.mjs",

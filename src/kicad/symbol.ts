@@ -77,6 +77,19 @@ export function librarySymbolPins(symbol: SExpression[]) {
     return pins;
 }
 
+/** Pins of one unit (unit 0 is shared by all units); a symbol without unit sub-symbols counts every pin. */
+export function librarySymbolUnitPinCount(symbol: SExpression[], unit: number) {
+    const units = symbol.filter((item): item is SExpression[] => isSExpressionList(item) && listHead(item) === 'symbol');
+    if (!units.length) return librarySymbolPins(symbol).length;
+    let count = 0;
+    for (const item of units) {
+        const match = (atom(item[1]) || '').match(/_(\d+)_\d+$/);
+        const owner = match ? Number(match[1]) : 0;
+        if (owner === 0 || owner === unit) count += librarySymbolPins(item).length;
+    }
+    return count;
+}
+
 const PASSIVE_PREFIXES = new Set([
     'R', 'C', 'L', 'FB', 'D', 'LED', 'F', 'J', 'P', 'SW', 'S', 'X', 'Y', 'Q', 'T', 'K', 'RV',
 ]);
@@ -122,7 +135,27 @@ export function normalizedComponentSymbol(
         const name = footprint.includes(':') ? footprint.slice(footprint.indexOf(':') + 1) : footprint;
         if (name) item[2] = token(`${footprintLibrary}:${footprintPrefix}${name}`, true);
     }
+    hideRedundantPinNames(source);
     return source;
+}
+
+/** Pin names that only repeat the pin number (or are empty) just clutter the symbol body. */
+export function hideRedundantPinNames(symbol: SExpression[]) {
+    const pins = librarySymbolPins(symbol);
+    if (!pins.length) return;
+    const redundant = pins.every(pin => {
+        const name = pin.name.trim();
+        return !name || name === '~' || name === pin.number;
+    });
+    if (!redundant) return;
+    const existing = symbol.find((item): item is SExpression[] => isSExpressionList(item) && listHead(item) === 'pin_names');
+    if (existing) {
+        const hide = existing.findIndex((item, index) => index > 0 && (isSExpressionList(item) ? listHead(item) === 'hide' : atom(item) === 'hide'));
+        if (hide > 0) existing.splice(hide, 1);
+        existing.push([token('hide'), token('yes')]);
+        return;
+    }
+    symbol.splice(2, 0, [token('pin_names'), [token('hide'), token('yes')]]);
 }
 
 function normalizedProperty(property: SExpression[]) {
@@ -170,9 +203,11 @@ export function embeddedLibrarySymbol(
         });
 
     const modern = targetVersion >= 20260000;
+    const pinNames = body.filter(item => isSExpressionList(item) && listHead(item) === 'pin_names');
     const output: SExpression[] = [
         token('symbol'),
         token(`${libraryName}:${sourceName}`, true),
+        ...pinNames,
         [token('exclude_from_sim'), token('no')],
         [token('in_bom'), token('yes')],
         [token('on_board'), token('yes')],
@@ -180,7 +215,7 @@ export function embeddedLibrarySymbol(
             [token('in_pos_files'), token('yes')],
             [token('duplicate_pin_numbers_are_jumpers'), token('no')],
         ] : []),
-        ...body,
+        ...body.filter(item => !pinNames.includes(item)),
         ...(modern ? [[token('embedded_fonts'), token('no')]] : []),
     ];
 

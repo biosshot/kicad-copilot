@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import { beautifySchematic } from '../src/circuit/beautify';
 import { getPcbSchematic, getSchematicContext } from '../src/kicad/schematic-reader';
 import { children, position, scalar } from '../src/kicad/schematic-assets';
-import { parseSExpression } from '../src/kicad/sexpr/ast';
+import { atom, findChild, parseSExpression } from '../src/kicad/sexpr/ast';
 import { planWireRemoval } from '../src/kicad/wire-removal';
 
 const output = resolve('.test-output/ground-layout');
@@ -19,8 +19,10 @@ const crossings = async () => {
     const wires = planWireRemoval(source, [], []).retained;
     return children(root, 'symbol').filter(s => scalar(s, 'lib_id') === 'power:GNDREF').flatMap(ground => {
         const p = position(ground);
+        // A ground whose stub arrives from above is rotated, so its glyph hangs upwards.
+        const [top, bottom] = Number(atom(findChild(ground, 'at')?.[3]) ?? 0) === 180 ? [p.y - 5, p.y - .5] : [p.y + .5, p.y + 5];
         return wires.filter(w => Math.max(w.start.x, w.end.x) > p.x - 2 && Math.min(w.start.x, w.end.x) < p.x + 2
-            && Math.max(w.start.y, w.end.y) > p.y + .5 && Math.min(w.start.y, w.end.y) < p.y + 5);
+            && Math.max(w.start.y, w.end.y) > top && Math.min(w.start.y, w.end.y) < bottom);
     });
 };
 const before = await connectivity();
