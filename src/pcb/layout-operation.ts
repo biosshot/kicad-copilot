@@ -32,6 +32,8 @@ type LocalOperation = {
     error?: Error;
     /** Stored layout whose application failed or has not completed; apply_operation retries it. */
     pendingApply?: { layoutId: string; status: 'ok' | 'failed_with_layout' };
+    /** True while apply_operation is writing the stored layout. */
+    applying?: boolean;
 };
 const operations = new Map<string, LocalOperation>();
 let starting = false;
@@ -260,19 +262,42 @@ export async function applyPcbLayout(operationId: string) {
     const operation = operations.get(operationId);
     if (!operation) throw new Error(`PCB layout operation not found or interrupted: ${operationId}`);
     if (operation.running) throw new Error('operation is still running; use wait_operation');
+    // A concurrent call joins the write already in flight instead of writing the PCB again.
+    if (operation.applying) return { status: 'running' as const, operation_id: operationId, stage: 'applying' };
     const pending = operation.pendingApply;
-    if (!pending) throw new Error('nothing to apply: the layout was already applied or none was generated');
+    if (!pending) {
+        const applied = operation.result?.applied === true ? operation.result : undefined;
+        if (applied) {
+            return {
+                status: 'already_applied' as const,
+                operation_id: operationId,
+                layout_id: applied.layout_id,
+                layout_status: applied.status,
+                applied: true,
+            };
+        }
+        throw new Error('nothing to apply: no layout was generated for this operation');
+    }
     // Clear synchronously before awaiting so a concurrent apply_operation sees nothing pending.
     operation.pendingApply = undefined;
+    operation.applying = true;
     try {
         await enqueueMutation(() => assemblePcbLayout(operation.active.pcb_path, pending.layoutId, 'Before apply_operation'));
     } catch (error) {
         operation.pendingApply = pending;
         throw error;
+    } finally {
+        operation.applying = false;
     }
     operation.error = undefined;
     operation.result = layoutApplied(operation.active, pending.layoutId, pending.status, undefined, true);
-    return operation.result;
+    return {
+        status: 'applied' as const,
+        operation_id: operationId,
+        layout_id: pending.layoutId,
+        layout_status: pending.status,
+        applied: true,
+    };
 }
 
 export async function waitPcbLayout(operationId: string, waitMs = 30_000) {

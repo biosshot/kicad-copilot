@@ -22,12 +22,12 @@ export async function cancelOperation(operationId: string) {
 }
 
 /** Operations known to this MCP process, including IDs lost when an initial wait was cancelled. */
-export function listOperations() {
+export async function listOperations() {
     // Targets come from raw input paths and resolved paths alike; report one native style.
     return {
         operations: [
             ...listPcbLayoutOperations(),
-            ...listPcbDslOperations(),
+            ...await listPcbDslOperations(),
             ...listPcbAnalysisOperations(),
             ...listLifecycleOperations(),
         ].map(operation => ('target' in operation && operation.target

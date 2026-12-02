@@ -11,6 +11,7 @@ import { requireKicadPcbFile } from '../pcb/paths';
 import { TEMP_DIR } from '../utils/dirs';
 import { enqueueMutation } from '../utils/mutation-queue';
 import { createOperationId } from '../operations/id';
+import { readRoutingProgress } from './routing-progress';
 
 const ROUTER_TIMEOUT_MS = 60 * 60 * 1000;
 
@@ -23,6 +24,8 @@ type PublicPcbDslResult = Readonly<{
     native_verification: 'passed' | 'failed' | 'not-run';
     /** True when the PCB file was written; false when the board was left unchanged. */
     applied: boolean;
+    /** Checkpoint of the PCB taken before the write; present only when applied is true. */
+    checkpointId?: string;
     diagnostics: RoutingResult['diagnostics'];
     metrics: RoutingResult['metrics'];
     artifacts_directory: string;
@@ -34,6 +37,7 @@ type PcbDslOperation = {
     status: 'running' | 'completed' | 'failed' | 'cancelled';
     stage: string;
     controller: AbortController;
+    artifactsDirectory: string;
     result?: PublicPcbDslResult;
     error?: string;
     done: Promise<void>;
@@ -91,12 +95,22 @@ function nativeVerificationDiagnostics(report: unknown): RoutingDiagnostic[] {
     }] : [];
 }
 
-function publicStatus(operation: PcbDslOperation) {
+function artifactsDirectoryFor(operationId: string) {
+    return join(TEMP_DIR, 'copilot-router', operationId.replace(':', '-'));
+}
+
+async function publicStatus(operation: PcbDslOperation) {
     if (operation.status === 'completed') return operation.result;
     if (operation.status === 'failed' || operation.status === 'cancelled') {
         throw new Error(operation.error || `PCB DSL ${operation.status}`);
     }
-    return { status: 'running', operation_id: operation.id, stage: operation.stage };
+    const progress = await readRoutingProgress(join(operation.artifactsDirectory, 'krt'));
+    return {
+        status: 'running',
+        operation_id: operation.id,
+        stage: operation.stage,
+        ...(progress ? { progress } : {}),
+    };
 }
 
 async function wait(operation: PcbDslOperation, waitMs: number) {
@@ -119,7 +133,7 @@ function trimOperations() {
 }
 
 async function runOperation(operation: PcbDslOperation, dslPath: string) {
-    const artifactsDirectory = join(TEMP_DIR, 'copilot-router', operation.id.replace(':', '-'));
+    const artifactsDirectory = operation.artifactsDirectory;
     try {
         await mkdir(artifactsDirectory, { recursive: true });
         operation.stage = 'importing';
@@ -179,6 +193,7 @@ async function runOperation(operation: PcbDslOperation, dslPath: string) {
         operation.stage = 'applying';
         let committed = false;
         let noChange = false;
+        let checkpointId: string | undefined;
         await enqueueMutation(async () => {
             const current = await readPcb(operation.path);
             operation.controller.signal.throwIfAborted();
@@ -191,7 +206,7 @@ async function runOperation(operation: PcbDslOperation, dslPath: string) {
             const unchanged = serializePcb(inspected.root) === current.source
                 && (!applyRules || await rulesFilesMatch(applied.outputPath!, current.path));
             if (!unchanged) {
-                await saveCheckpoint(current.path, 'Before run_pcb_router_dsl');
+                checkpointId = await saveCheckpoint(current.path, 'Before run_pcb_router_dsl');
                 await atomicWritePcb(current.path, current.source, inspected.root);
                 if (applyRules) {
                     await replaceFileIfPresent(projectPath(applied.outputPath!, '.kicad_pro'), projectPath(current.path, '.kicad_pro'));
@@ -200,6 +215,7 @@ async function runOperation(operation: PcbDslOperation, dslPath: string) {
             }
             committed = await boardFilesHash(current.path) !== hashBefore;
             noChange = !committed;
+            if (!committed) checkpointId = undefined;
         });
         if (noChange) {
             diagnostics.push({
@@ -217,6 +233,7 @@ async function runOperation(operation: PcbDslOperation, dslPath: string) {
             zones: result.copper?.zones.length ?? 0,
             native_verification: nativeVerification,
             applied: committed,
+            ...(checkpointId ? { checkpointId } : {}),
             diagnostics,
             metrics: result.metrics,
             artifacts_directory: artifactsDirectory,
@@ -237,7 +254,7 @@ async function runOperation(operation: PcbDslOperation, dslPath: string) {
 export async function runPcbRouterDsl(
     path: string,
     dslFile: string,
-    waitMs = 30_000,
+    waitMs = 50_000,
 ) {
     await requireKicadPcbFile(path);
     const active = [...operations.values()].find(operation => operation.status === 'running');
@@ -253,6 +270,7 @@ export async function runPcbRouterDsl(
         status: 'running',
         stage: 'starting',
         controller,
+        artifactsDirectory: artifactsDirectoryFor(operationId),
         done,
     };
     operations.set(operation.id, operation);
@@ -260,14 +278,20 @@ export async function runPcbRouterDsl(
     return wait(operation, waitMs);
 }
 
-export function listPcbDslOperations() {
-    return [...operations.values()].map(operation => ({
-        operation_id: operation.id,
-        kind: 'pcb-dsl' as const,
-        status: operation.status,
-        stage: operation.stage,
-        target: operation.path,
-        ...(operation.error ? { error: operation.error } : {}),
+export async function listPcbDslOperations() {
+    return Promise.all([...operations.values()].map(async operation => {
+        const progress = operation.status === 'running'
+            ? await readRoutingProgress(join(operation.artifactsDirectory, 'krt'))
+            : undefined;
+        return {
+            operation_id: operation.id,
+            kind: 'pcb-dsl' as const,
+            status: operation.status,
+            stage: operation.stage,
+            target: operation.path,
+            ...(operation.error ? { error: operation.error } : {}),
+            ...(progress ? { progress } : {}),
+        };
     }));
 }
 

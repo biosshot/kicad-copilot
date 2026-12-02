@@ -43,7 +43,7 @@ Use the installed standalone skill launcher `scripts/kicad-copilot-cli.js` with 
 - `analyze_schematic` does not run ERC. `analyze_pcb` does not run DRC. Use `check_pcb_drc` (native `kicad-cli pcb drc`, board never modified) for DRC and `kicad-cli` directly for ERC.
 - Inspect before editing: `inspect_net`, `inspect_component`, `get_pcb_stack_layers`, `get_pcb_drc_rules`, `get_schematic_groups`. Look with `preview_pcb` and `preview_component`. Check a layout DSL with `validate_pcb_dsl` before `make_pcb_layout`.
 - `annotate_designators` renumbers the whole project hierarchy; run `import_pcb_changes` afterwards.
-- `list_operations` recovers lost operation IDs. `apply_operation` retries writing a generated `make_pcb_layout` result that failed to apply; it never reruns the operation.
+- `list_operations` recovers lost operation IDs. `apply_operation` retries writing a generated `make_pcb_layout` result that failed to apply; it never reruns the operation and returns `already_applied` for a layout that was already written.
 - Tool responses over 8 KiB are saved to a file; the reply holds `path`, `mime_type` and `bytes`. Read that file instead of calling the tool again.
 - Do not restore a successfully applied result automatically. Stop, report evidence, and ask the user to choose `KEEP`, `FIX`, or `RESTORE`.
 

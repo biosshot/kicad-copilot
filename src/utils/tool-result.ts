@@ -74,12 +74,13 @@ export async function runTool(operation: () => Promise<unknown>) {
     }
 }
 
-/** Like runCompactTool, but a run that ended with status 'failed' is returned with isError: true and its payload kept. */
+/** Like runCompactTool, but a run that ended with status 'failed' or 'cancelled' is returned with isError: true and its payload kept. */
 export async function runOperationTool(operation: () => Promise<unknown>) {
     try {
         const value = await operation();
         const result = await spillingResult(value, true);
-        const failed = typeof value === 'object' && value !== null && (value as { status?: unknown }).status === 'failed';
+        const status = typeof value === 'object' && value !== null ? (value as { status?: unknown }).status : undefined;
+        const failed = status === 'failed' || status === 'cancelled';
         return failed ? { ...result, isError: true } : result;
     } catch (error) {
         return errorResult(error);

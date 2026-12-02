@@ -33,7 +33,7 @@ export function registerPcbTools(server: McpServer) {
         inputSchema: z.object({
             path: z.string().min(1).describe('Source .kicad_pcb path.'),
             file: z.string().min(1).describe('Trusted JavaScript analysis DSL file (not a routing DSL).'),
-            wait_ms: z.number().int().min(1_000).max(55_000).default(30_000),
+            wait_ms: z.number().int().min(1_000).max(55_000).default(50_000),
         }),
     }, async ({ path, file, wait_ms }) => runOperationTool(() => runPcbAnalysis(path, file, wait_ms)));
 
@@ -158,11 +158,11 @@ export function registerPcbTools(server: McpServer) {
         'run_pcb_router_dsl',
         {
             title: 'Run PCB DSL',
-            description: `Apply stackup, DRC, copper-only, or routing intent through eda-copilot-router, verify natively, and commit atomically. Result field applied is true when the PCB file was written. PCB instructions: ${PCB_DOC_PATH}`,
+            description: `Apply stackup, DRC, copper-only, or routing intent through eda-copilot-router, verify natively, and commit atomically. Result field applied is true when the PCB file was written; checkpointId then names the checkpoint taken before the write (use it with restore_checkpoint). Running results include progress.log_tail (last router log lines). Default wait_ms 50000. PCB instructions: ${PCB_DOC_PATH}`,
             inputSchema: z.object({
                 path: z.string().min(1).describe('Target .kicad_pcb path.'),
                 file: z.string().min(1).describe('JavaScript PCB routing DSL file path.'),
-                wait_ms: z.number().int().min(1_000).max(55_000).default(30_000)
+                wait_ms: z.number().int().min(1_000).max(55_000).default(50_000)
                     .describe('Initial synchronous wait before returning a pcb-dsl operation_id.'),
             }),
         },

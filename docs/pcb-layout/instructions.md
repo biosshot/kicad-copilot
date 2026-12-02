@@ -26,7 +26,7 @@ Read `dsl.ts` as the exact syntax source. Do not invent helpers or stale options
 1. Define board, holes, blocks, components, and only justified constraints.
 2. If mechanics changed, read `mechanical-validation.md` and run a mechanical preview DSL first with `solver({ preview: true, placeOnlyComponents: [...] })`.
 3. Call `make_pcb_layout({ path, file })`. If it returns `status: "running"`, call `wait_operation({ operation_id })` until terminal.
-4. A successful returned PCB (`status: "ok"`, `applied: true`) is applied after a checkpoint. A `status: "failed_with_layout"` result is stored but not written (`applied: false`, `apply_pending: true`); write it only with `apply_operation` after the user accepts it. There is no other assembly follow-up call.
+4. A successful returned PCB (`status: "ok"`, `applied: true`) is applied after a checkpoint. A `status: "failed_with_layout"` result is stored but not written (`applied: false`, `apply_pending: true`); write it only with `apply_operation` after the user accepts it. `apply_operation` returns `status: "applied"` when it writes the layout and `status: "already_applied"` when the layout was already written, so a repeated call does not write again. There is no other assembly follow-up call.
 5. Inspect solver diagnostics. Run focused `analyze_pcb` with `placement` and any relevant fields.
 6. Create a native KiCad preview only for the triggers in `mechanical-validation.md` or when visual validation is useful.
 7. Fix an obvious in-scope mechanical error. For subjective results or unresolved findings, stop and ask `KEEP`, `FIX`, or `RESTORE`.
