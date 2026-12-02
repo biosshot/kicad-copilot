@@ -2,6 +2,7 @@ import { cancelLifecycle, listLifecycleOperations, waitLifecycle } from '../anal
 import { cancelPcbAnalysis, listPcbAnalysisOperations, waitPcbAnalysis } from '../analysis/pcb-operation';
 import { applyPcbLayout, cancelPcbLayout, listPcbLayoutOperations, waitPcbLayout } from '../pcb/layout-operation';
 import { cancelPcbDsl, listPcbDslOperations, waitPcbDsl } from '../routing/routing-operation';
+import { resolve } from 'node:path';
 import { parseOperationId } from './id';
 
 export async function waitOperation(operationId: string, waitMs = 30_000) {
@@ -22,13 +23,16 @@ export async function cancelOperation(operationId: string) {
 
 /** Operations known to this MCP process, including IDs lost when an initial wait was cancelled. */
 export function listOperations() {
+    // Targets come from raw input paths and resolved paths alike; report one native style.
     return {
         operations: [
             ...listPcbLayoutOperations(),
             ...listPcbDslOperations(),
             ...listPcbAnalysisOperations(),
             ...listLifecycleOperations(),
-        ],
+        ].map(operation => ('target' in operation && operation.target
+            ? { ...operation, target: resolve(operation.target) }
+            : operation)),
     };
 }
 

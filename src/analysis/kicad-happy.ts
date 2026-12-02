@@ -361,14 +361,26 @@ async function prepareKicadHappy() {
     return assetPreparation;
 }
 
-async function checkedInputPath(inputPath: string) {
+async function checkedInputPath(inputPath: string, tool?: string, extensions?: string[]) {
     const path = resolve(inputPath);
-    await stat(path).catch((error) => {
+    const info = await stat(path).catch((error) => {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
             throw new Error(`Analysis input does not exist: ${path}`);
         }
         throw error;
     });
+    if (!tool || !extensions || info.isDirectory()) return path;
+    const extension = extname(path).toLowerCase();
+    if (!extensions.includes(extension)) {
+        const hint = extension === '.kicad_pcb'
+            ? ' Use analyze_pcb for .kicad_pcb files.'
+            : extension === '.kicad_sch'
+                ? ' Use analyze_schematic for .kicad_sch files.'
+                : '';
+        throw new Error(
+            `${tool} expected ${extensions.join(', ')} or a KiCad project directory; got ${extension || 'a file without an extension'}: ${path}.${hint}`,
+        );
+    }
     return path;
 }
 
@@ -437,12 +449,12 @@ export async function analyzeSchematic(
     inputPath: string,
     options: SchematicAnalysisOptions = {},
 ) {
-    const [asset, python, path, runDirectory] = await Promise.all([
+    const [asset, python, path] = await Promise.all([
         prepareKicadHappy(),
         getPython(),
-        checkedInputPath(inputPath),
-        createRun(),
+        checkedInputPath(inputPath, 'analyze_schematic', ['.kicad_sch', '.kicad_pro']),
     ]);
+    const runDirectory = await createRun();
     const reportPath = join(runDirectory, 'schematic.json');
     const raw = await runScript(
         asset,
@@ -463,12 +475,12 @@ export async function analyzeSchematic(
 }
 
 export async function analyzePcb(inputPath: string, options: PcbAnalysisOptions = {}) {
-    const [asset, python, path, runDirectory] = await Promise.all([
+    const [asset, python, path] = await Promise.all([
         prepareKicadHappy(),
         getPython(),
-        checkedInputPath(inputPath),
-        createRun(),
+        checkedInputPath(inputPath, 'analyze_pcb', ['.kicad_pcb', '.kicad_pro']),
     ]);
+    const runDirectory = await createRun();
     const requestedThermal = options.thermal === true || options.all === true;
     const requestedEmc = options.emc === true || options.all === true;
     const schematicInput = await automaticSchematicInput(path, options.schematic);
@@ -540,6 +552,21 @@ export async function analyzePcb(inputPath: string, options: PcbAnalysisOptions 
     return writeResult(runDirectory, result);
 }
 
+/**
+ * lifecycle_audit.py reports sources_available as a list of source names that returned data for at
+ * least one part. Only truthy, non-failed entries count; anything else (missing, empty, false) does not.
+ */
+export function lifecycleSourcesAvailable(value: unknown): boolean {
+    const usable = (item: unknown) => {
+        if (!item) return false;
+        if (typeof item === 'object') return (item as { ok?: unknown }).ok === true;
+        return true;
+    };
+    if (Array.isArray(value)) return value.some(usable);
+    if (value && typeof value === 'object') return Object.values(value).some(usable);
+    return false;
+}
+
 export type LifecycleAuditOptions = {
     sources?: Array<'lcsc' | 'digikey' | 'mouser' | 'element14'>;
     temperature?: 'commercial' | 'industrial' | 'extended' | 'automotive' | 'military' | string;
@@ -552,12 +579,12 @@ export async function runLifecycleAudit(
     options: LifecycleAuditOptions = {},
     signal?: AbortSignal,
 ) {
-    const [asset, python, path, runDirectory] = await Promise.all([
+    const [asset, python, path] = await Promise.all([
         prepareKicadHappy(),
         getPython(),
-        checkedInputPath(inputPath),
-        createRun(),
+        checkedInputPath(inputPath, 'audit_lifecycle', ['.kicad_sch', '.kicad_pro']),
     ]);
+    const runDirectory = await createRun();
     const schematicPath = join(runDirectory, 'schematic.json');
     const lifecyclePath = join(runDirectory, 'lifecycle.json');
     await runScript(
@@ -577,6 +604,10 @@ export async function runLifecycleAudit(
     if (capabilityNote) skipped.push(capabilityNote);
     const missingMpn = Number(lifecycle.components_without_mpn || 0);
     if (missingMpn > 0) skipped.push(`${missingMpn} component(s) were skipped because no MPN was available.`);
+    // Without a lifecycle source no part was looked up, so lifecycle-category findings are not evidence.
+    if (!lifecycleSourcesAvailable(lifecycle.sources_available) && Array.isArray(lifecycle.findings)) {
+        lifecycle.findings = lifecycle.findings.filter(item => asRecord(item)?.category !== 'lifecycle');
+    }
     const result = compactReports([lifecycle], 'lifecycle', {
         includeActionableInfo: true,
         includeFindings: options.findings !== false,

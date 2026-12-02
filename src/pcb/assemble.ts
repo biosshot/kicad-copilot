@@ -5,7 +5,7 @@ import { atomicWritePcb, fileHash } from '../kicad/pcb-writer';
 import { readStoredLayout } from './layout-cache';
 import { resolve } from 'node:path';
 
-export async function assemblePcbLayout(pcbPath: string, layoutId: string) {
+export async function assemblePcbLayout(pcbPath: string, layoutId: string, checkpointLabel = 'Before make_pcb_layout') {
     const layout = await readStoredLayout(layoutId);
     if (!layout) throw new Error('PCB layout not found; run make_pcb_layout again');
     if (resolve(pcbPath) !== resolve(layout.pcb_path)) throw new Error('layout_id belongs to another PCB');
@@ -18,7 +18,7 @@ export async function assemblePcbLayout(pcbPath: string, layoutId: string) {
     }
     const pcb = await readPcb(pcbPath);
     applyBoardAssemble(pcb.root, pcb.version, layout.pcb);
-    await saveCheckpoint(pcb.path, 'Before PCB layout assembly');
+    await saveCheckpoint(pcb.path, checkpointLabel);
     await atomicWritePcb(pcb.path, pcb.source, pcb.root);
     return 'ok';
 }

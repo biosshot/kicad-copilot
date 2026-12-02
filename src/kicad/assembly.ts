@@ -2641,6 +2641,13 @@ export async function applyCircuitAssembly(
 
         const retainedCircuit = readPage(applySourceEdits(source, edits), path, localContext.rootPath, localContext.assets).circuit;
         for (const item of assembly.added_net || []) {
+            if (item.net.trim().toUpperCase() === 'NC') {
+                // The backend drops NC requests for already-connected pins; place the marker here.
+                const point = existingPinPoints.get(`${baseDesignator(item.designator)}_pin_${item.pin_number}`);
+                if (!point) report(`pin not found: ${baseDesignator(item.designator)}_pin_${item.pin_number}`, 'no-connect skipped');
+                else if (inputSignal(input, item.designator, item.pin_number)?.trim().toUpperCase() !== 'NC') objects.push(noConnect(point));
+                continue;
+            }
             const oldSignal = inputSignal(input, item.designator, item.pin_number);
             // A partial rebuild can remove the shared wire or its label. The
             // original net name alone does not mean the retained pin is still connected.

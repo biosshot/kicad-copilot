@@ -1,9 +1,10 @@
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
-import { extname, join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { getSupportedKicadCli } from '../kicad/cli';
 import { runProcessChecked } from '../utils/process';
 import { TEMP_DIR } from '../utils/dirs';
 import { findPcbProjectPath } from './project-path';
+import { requireKicadPcbFile } from './paths';
 
 type DrcItem = { description?: string; pos?: { x?: number; y?: number }; uuid?: string };
 type DrcEntry = { type?: string; description?: string; severity?: string; items?: DrcItem[] };
@@ -12,12 +13,6 @@ type DrcReport = {
     unconnected_items?: DrcEntry[];
     schematic_parity?: DrcEntry[];
 };
-
-function assertPcb(path: string) {
-    const target = resolve(path);
-    if (extname(target).toLowerCase() !== '.kicad_pcb') throw new Error('Expected a .kicad_pcb file.');
-    return target;
-}
 
 const item = (value: DrcItem) => ({
     ...(value.description ? { description: value.description } : {}),
@@ -53,7 +48,7 @@ export function groupDrcEntries(entries: DrcEntry[], limit: number) {
 }
 
 export async function checkPcbDrc(path: string, limit = 24) {
-    const target = assertPcb(path);
+    const target = await requireKicadPcbFile(path);
     const cli = await getSupportedKicadCli();
     await mkdir(TEMP_DIR, { recursive: true });
     const directory = await mkdtemp(join(TEMP_DIR, 'drc-'));
@@ -91,7 +86,7 @@ const pick = (value: Record<string, unknown> | undefined, keys: string[]) => Obj
 );
 
 export async function getPcbDrcRules(path: string) {
-    const target = assertPcb(path);
+    const target = await requireKicadPcbFile(path);
     const projectPath = await findPcbProjectPath(target);
     if (!projectPath) throw new Error('No .kicad_pro found next to the PCB; KiCad defaults apply.');
     const project = JSON.parse(await readFile(projectPath, 'utf8')) as {

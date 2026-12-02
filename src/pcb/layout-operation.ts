@@ -19,6 +19,7 @@ import {
 import { createOperationId } from '../operations/id';
 import { enqueueMutation } from '../utils/mutation-queue';
 import { assemblePcbLayout } from './assemble';
+import { looksLikeRoutingDsl } from './dsl-text';
 
 type LayoutResult = Awaited<ReturnType<typeof finishResponse>>;
 type LocalOperation = {
@@ -62,6 +63,19 @@ function record(value: unknown): Record<string, unknown> | undefined {
         : undefined;
 }
 
+function reportText(value: unknown) {
+    if (typeof value === 'string') return value;
+    try {
+        return JSON.stringify(value);
+    } catch {
+        return String(value);
+    }
+}
+
+function truncate(text: string, max: number) {
+    return text.length > max ? `${text.slice(0, max)}... [truncated ${text.length - max} chars]` : text;
+}
+
 function resultStatus(response: MakePcbLayoutResponse) {
     const status = record(response.toolReport)?.status;
     return status === 'error' ? 'failed_with_layout' as const : 'ok' as const;
@@ -79,7 +93,11 @@ async function finishResponse(
     onStored?: (layoutId: string, status: 'ok' | 'failed_with_layout') => void,
 ) {
     signal.throwIfAborted();
-    if (!response.pcb) return pcbLayoutWithoutPlacementResult(active.operation_id, response);
+    if (!response.pcb) {
+        const failed = pcbLayoutWithoutPlacementResult(active.operation_id, response);
+        const report = failed.report === undefined ? '' : ` Solver report: ${truncate(reportText(failed.report), 2000)}`;
+        throw new Error(`make_pcb_layout produced no placement: ${failed.message}${report}`);
+    }
     const layoutId = randomUUID();
     const [preview, debugPath] = await Promise.all([
         savePreviewImageFiles(response.preview_image_url, layoutId),
@@ -102,11 +120,16 @@ async function finishResponse(
         created_at: Date.now(),
     });
     onStored?.(layoutId, status);
+    const content = response.content || response.error;
+    // Issue-bearing layouts stay stored only; the PCB is written when apply_operation is called.
+    if (status === 'failed_with_layout') {
+        return layoutApplied(active, layoutId, status, content, false, previewPath, previewSvgPath, debugPath);
+    }
     await enqueueMutation(() => {
         signal.throwIfAborted();
         return assemblePcbLayout(active.pcb_path, layoutId);
     });
-    return layoutApplied(active, layoutId, status, response.content || response.error, previewPath, previewSvgPath, debugPath);
+    return layoutApplied(active, layoutId, status, content, true, previewPath, previewSvgPath, debugPath);
 }
 
 function layoutApplied(
@@ -114,15 +137,17 @@ function layoutApplied(
     layoutId: string,
     status: 'ok' | 'failed_with_layout',
     content: string | undefined,
+    applied: boolean,
     previewPath?: string,
     previewSvgPath?: string,
     debugPath?: string,
 ) {
     return {
         status,
-        applied: true,
+        applied,
         operation_id: active.operation_id,
         layout_id: layoutId,
+        ...(!applied ? { apply_pending: true } : {}),
         ...(status === 'failed_with_layout' && content ? { message: content } : {}),
         ...(previewPath ? { preview_path: previewPath } : {}),
         ...(previewSvgPath ? { preview_svg_path: previewSvgPath } : {}),
@@ -142,6 +167,19 @@ async function wait(operation: LocalOperation, waitMs: number) {
     return { status: 'running' as const, operation_id: operation.active.operation_id, progress: operation.progress };
 }
 
+/** Reject routing DSL files before any PCB mutation: make_pcb_layout only accepts placement DSL. */
+async function assertPlacementDsl(file: string) {
+    const code = await readFile(file, 'utf8').catch((error: NodeJS.ErrnoException) => {
+        throw new Error(error.code === 'ENOENT' ? `make_pcb_layout DSL file not found: ${file}` : error.message);
+    });
+    if (looksLikeRoutingDsl(code)) {
+        throw new Error(
+            `make_pcb_layout expects a placement DSL, but ${file} looks like a routing DSL (drc()/runAll). `
+            + 'Use run_pcb_router_dsl for routing files.',
+        );
+    }
+}
+
 export async function makePcbLayout(pcbPath: string, file: string, waitMs = 30_000) {
     if (starting || [...operations.values()].some(operation => operation.running)) {
         throw new Error('make_pcb_layout is already running');
@@ -150,6 +188,7 @@ export async function makePcbLayout(pcbPath: string, file: string, waitMs = 30_0
     let operation: LocalOperation;
     let releaseLock: (() => Promise<void>) | undefined;
     try {
+        await assertPlacementDsl(file);
         releaseLock = await acquireLayoutLock();
         const stale = await readActiveLayout();
         if (stale) await clearActiveLayout(stale.operation_id);
@@ -176,7 +215,8 @@ export async function makePcbLayout(pcbPath: string, file: string, waitMs = 30_0
                 });
                 current.result = await finishResponse(active, response as MakePcbLayoutResponse, current.controller.signal,
                     (layoutId, status) => { current.pendingApply = { layoutId, status }; });
-                current.pendingApply = undefined;
+                // A stored layout that was not written (failed_with_layout) stays pending for apply_operation.
+                if (current.result.status !== 'failed_with_layout') current.pendingApply = undefined;
             } catch (error) {
                 current.error = error instanceof Error ? error : new Error(String(error));
             } finally {
@@ -196,12 +236,19 @@ export async function makePcbLayout(pcbPath: string, file: string, waitMs = 30_0
     return wait(operation, waitMs);
 }
 
+/** Single source of truth for layout status, shared by wait_operation and list_operations. */
+function layoutStatus(operation: LocalOperation) {
+    if (operation.running) return 'running' as const;
+    if (operation.error) return 'failed' as const;
+    return operation.result ? operation.result.status : 'failed' as const;
+}
+
 export function listPcbLayoutOperations() {
     return [...operations.values()].map(operation => ({
         operation_id: operation.active.operation_id,
         kind: 'pcb-layout' as const,
-        status: operation.running ? 'running' as const : operation.error ? 'failed' as const : 'completed' as const,
-        stage: operation.running ? operation.progress?.stage ?? 'running' : operation.error ? 'failed' : 'completed',
+        status: layoutStatus(operation),
+        stage: operation.running ? operation.progress?.stage ?? 'running' : layoutStatus(operation),
         target: operation.active.pcb_path,
         ...(operation.pendingApply ? { apply_pending: true } : {}),
         ...(operation.error ? { error: operation.error.message } : {}),
@@ -215,10 +262,16 @@ export async function applyPcbLayout(operationId: string) {
     if (operation.running) throw new Error('operation is still running; use wait_operation');
     const pending = operation.pendingApply;
     if (!pending) throw new Error('nothing to apply: the layout was already applied or none was generated');
-    await enqueueMutation(() => assemblePcbLayout(operation.active.pcb_path, pending.layoutId));
+    // Clear synchronously before awaiting so a concurrent apply_operation sees nothing pending.
     operation.pendingApply = undefined;
+    try {
+        await enqueueMutation(() => assemblePcbLayout(operation.active.pcb_path, pending.layoutId, 'Before apply_operation'));
+    } catch (error) {
+        operation.pendingApply = pending;
+        throw error;
+    }
     operation.error = undefined;
-    operation.result = layoutApplied(operation.active, pending.layoutId, pending.status, undefined);
+    operation.result = layoutApplied(operation.active, pending.layoutId, pending.status, undefined, true);
     return operation.result;
 }
 
@@ -231,7 +284,8 @@ export async function waitPcbLayout(operationId: string, waitMs = 30_000) {
 export async function cancelPcbLayout(operationId: string) {
     const operation = operations.get(operationId);
     if (!operation) throw new Error(`PCB layout operation not found or interrupted: ${operationId}`);
-    if (operation.running) operation.controller.abort();
+    if (!operation.running) return { status: layoutStatus(operation), operation_id: operationId };
+    operation.controller.abort();
     return { status: 'cancel_requested' as const, operation_id: operationId };
 }
 

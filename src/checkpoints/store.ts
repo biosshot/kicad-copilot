@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
-import { basename, dirname, join, resolve } from 'node:path';
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { basename, dirname, extname, join, resolve } from 'node:path';
 import { CACHE_DIR } from '../utils/dirs';
 
 type Checkpoint = {
@@ -96,8 +96,29 @@ async function saveCheckpointBytes(path: string, bytes: Buffer, description: str
     return id;
 }
 
+const CHECKPOINT_EXTENSIONS = ['.kicad_sch', '.kicad_pcb'];
+
+function requireCheckpointFile(path: string) {
+    const target = resolve(path);
+    const extension = extname(target).toLowerCase();
+    if (!CHECKPOINT_EXTENSIONS.includes(extension)) {
+        throw new Error(`checkpoints support ${CHECKPOINT_EXTENSIONS.join(' and ')} files; got ${extension || 'a file without an extension'}: ${target}`);
+    }
+    return target;
+}
+
+async function requireExistingFile(target: string) {
+    const info = await stat(target).catch((error) => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error(`file not found: ${target}`);
+        throw error;
+    });
+    if (!info.isFile()) throw new Error(`file not found: ${target}`);
+}
+
 export async function listCheckpoints(path: string, limit = 20, page = 1) {
-    const metadata = await readMetadata(resolve(path));
+    const target = resolve(path);
+    await requireExistingFile(target);
+    const metadata = await readMetadata(target);
     const start = (page - 1) * limit;
     const checkpoints = metadata.checkpoints.slice(start, start + limit).map(({ id, created_at, description }) => ({
         id,
@@ -114,7 +135,7 @@ export async function listCheckpoints(path: string, limit = 20, page = 1) {
 }
 
 export async function saveCheckpoint(path: string, description = 'Manual checkpoint') {
-    const target = resolve(path);
+    const target = requireCheckpointFile(path);
     const bytes = await readFile(target).catch(() => {
         throw new Error(`path not found: ${target}`);
     });

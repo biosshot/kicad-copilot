@@ -6,7 +6,8 @@ import { applyKiCadRoutingResult, importKiCadRoutingBoard } from 'eda-copilot-ro
 import { saveCheckpoint } from '../checkpoints/store';
 import { readPcb } from '../kicad/pcb-reader';
 import { inspectPcbCandidate, pcbDrcMetrics } from '../kicad/pcb-validation';
-import { atomicWritePcb } from '../kicad/pcb-writer';
+import { atomicWritePcb, serializePcb, sourceHash } from '../kicad/pcb-writer';
+import { requireKicadPcbFile } from '../pcb/paths';
 import { TEMP_DIR } from '../utils/dirs';
 import { enqueueMutation } from '../utils/mutation-queue';
 import { createOperationId } from '../operations/id';
@@ -20,6 +21,8 @@ type PublicPcbDslResult = Readonly<{
     vias: number;
     zones: number;
     native_verification: 'passed' | 'failed' | 'not-run';
+    /** True when the PCB file was written; false when the board was left unchanged. */
+    applied: boolean;
     diagnostics: RoutingResult['diagnostics'];
     metrics: RoutingResult['metrics'];
     artifacts_directory: string;
@@ -40,6 +43,21 @@ const operations = new Map<string, PcbDslOperation>();
 
 function projectPath(boardPath: string, suffix: '.kicad_pro' | '.kicad_dru') {
     return `${boardPath.slice(0, -extname(boardPath).length)}${suffix}`;
+}
+
+/** Hash of the files a routing transaction may change (board, project rules, custom DRC rules). */
+async function boardFilesHash(boardPath: string) {
+    const parts = await Promise.all([boardPath, projectPath(boardPath, '.kicad_pro'), projectPath(boardPath, '.kicad_dru')]
+        .map(file => readFile(file).catch(() => Buffer.alloc(0))));
+    return sourceHash(Buffer.concat(parts.flatMap(part => [Buffer.from(`${part.length}:`), part])));
+}
+
+async function rulesFilesMatch(candidateBoard: string, currentBoard: string) {
+    for (const suffix of ['.kicad_pro', '.kicad_dru'] as const) {
+        const [next, now] = await Promise.all([candidateBoard, currentBoard].map(board => readFile(projectPath(board, suffix)).catch(() => undefined)));
+        if (next !== undefined && (now === undefined || !next.equals(now))) return false;
+    }
+    return true;
 }
 
 async function replaceFile(source: string, target: string) {
@@ -159,19 +177,37 @@ async function runOperation(operation: PcbDslOperation, dslPath: string) {
         operation.controller.signal.throwIfAborted();
 
         operation.stage = 'applying';
+        let committed = false;
+        let noChange = false;
         await enqueueMutation(async () => {
             const current = await readPcb(operation.path);
             operation.controller.signal.throwIfAborted();
             if (current.source !== sourceBeforeRouting) {
                 throw new Error('PCB changed during routing; refusing to overwrite the newer board.');
             }
-            await saveCheckpoint(current.path, 'Before copilot-router PCB DSL');
-            await atomicWritePcb(current.path, current.source, inspected.root);
-            if (applyRules) {
-                await replaceFileIfPresent(projectPath(applied.outputPath!, '.kicad_pro'), projectPath(current.path, '.kicad_pro'));
-                await replaceFileIfPresent(projectPath(applied.outputPath!, '.kicad_dru'), projectPath(current.path, '.kicad_dru'));
+            const hashBefore = await boardFilesHash(current.path);
+            // A router that falls back to the original copper yields a byte-identical board;
+            // keep the file untouched and skip the checkpoint instead of reporting a write.
+            const unchanged = serializePcb(inspected.root) === current.source
+                && (!applyRules || await rulesFilesMatch(applied.outputPath!, current.path));
+            if (!unchanged) {
+                await saveCheckpoint(current.path, 'Before run_pcb_router_dsl');
+                await atomicWritePcb(current.path, current.source, inspected.root);
+                if (applyRules) {
+                    await replaceFileIfPresent(projectPath(applied.outputPath!, '.kicad_pro'), projectPath(current.path, '.kicad_pro'));
+                    await replaceFileIfPresent(projectPath(applied.outputPath!, '.kicad_dru'), projectPath(current.path, '.kicad_dru'));
+                }
             }
+            committed = await boardFilesHash(current.path) !== hashBefore;
+            noChange = !committed;
         });
+        if (noChange) {
+            diagnostics.push({
+                code: 'PCB_DSL_NO_BOARD_CHANGE',
+                severity: 'info',
+                message: 'The router result is identical to the current board; the PCB file was not modified (applied: false).',
+            });
+        }
 
         operation.result = {
             status: result.status,
@@ -180,6 +216,7 @@ async function runOperation(operation: PcbDslOperation, dslPath: string) {
             vias: result.copper?.vias.length ?? 0,
             zones: result.copper?.zones.length ?? 0,
             native_verification: nativeVerification,
+            applied: committed,
             diagnostics,
             metrics: result.metrics,
             artifacts_directory: artifactsDirectory,
@@ -202,6 +239,7 @@ export async function runPcbRouterDsl(
     dslFile: string,
     waitMs = 30_000,
 ) {
+    await requireKicadPcbFile(path);
     const active = [...operations.values()].find(operation => operation.status === 'running');
     if (active) throw new Error(`PCB DSL operation is already running: ${active.id}`);
     const controller = new AbortController();
@@ -242,7 +280,8 @@ export async function waitPcbDsl(operationId: string, waitMs = 30_000) {
 export function cancelPcbDsl(operationId: string) {
     const operation = operations.get(operationId);
     if (!operation) throw new Error(`PCB DSL operation not found: ${operationId}`);
-    if (operation.status === 'running') operation.controller.abort();
+    if (operation.status !== 'running') return { status: operation.status, operation_id: operationId };
+    operation.controller.abort();
     return { status: 'cancel_requested' as const, operation_id: operationId };
 }
 

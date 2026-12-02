@@ -15,9 +15,35 @@ function bbox(points: PointMm[]) {
     };
 }
 
+function editDistance(a: string, b: string) {
+    let previous = Array.from({ length: b.length + 1 }, (_, index) => index);
+    for (let i = 1; i <= a.length; i++) {
+        const current = [i];
+        for (let j = 1; j <= b.length; j++) {
+            current[j] = Math.min(
+                previous[j] + 1,
+                current[j - 1] + 1,
+                previous[j - 1] + (a[i - 1].toLowerCase() === b[j - 1].toLowerCase() ? 0 : 1),
+            );
+        }
+        previous = current;
+    }
+    return previous[b.length];
+}
+
+/** Up to five net names closest to the requested one, for unknown-net hints. */
+function closestNetNames(names: string[], wanted: string) {
+    return [...new Set(names)]
+        .map(name => ({ name, distance: editDistance(wanted, name) }))
+        .sort((a, b) => a.distance - b.distance || a.name.localeCompare(b.name))
+        .slice(0, 5)
+        .map(item => item.name);
+}
+
 export async function inspectNet(path: string, net: string) {
     const { board } = await captureBoardV2(path);
     const known = board.nets.some(item => item.name === net);
+    const hint = known ? undefined : closestNetNames(board.nets.map(item => item.name), net);
     const pads = board.pads.filter(pad => pad.net === net);
     const { tracks, vias, zones } = board.copper.fixed;
     const netTracks = tracks.filter(track => track.net === net);
@@ -46,6 +72,7 @@ export async function inspectNet(path: string, net: string) {
         zones: netZones.map(zone => ({ id: zone.id, layers: zone.layers, kind: zone.kind })),
         bbox: bbox(points),
         notes: ['Connectivity is not inferred from geometry; run check_pcb_drc to find unconnected items for this net.'],
+        ...(hint ? { hint: hint.length ? hint : ['The board has no nets.'] } : {}),
     };
 }
 

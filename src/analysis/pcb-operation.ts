@@ -1,9 +1,10 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { renderAnalysisReport, runAnalysisDsl, type AnalysisImage } from 'eda-copilot-backend/analyze';
 import sharp from 'sharp';
 import { createOperationId } from '../operations/id';
 import { captureBoardV2 } from '../pcb/board-v2';
+import { looksLikeRoutingDsl } from '../pcb/dsl-text';
 import { TEMP_DIR } from '../utils/dirs';
 
 async function analyze(path: string, file: string, operation: PcbAnalysisOperation) {
@@ -107,7 +108,19 @@ export async function waitPcbAnalysis(id: string, waitMs: number) {
     return operation.result ?? { status: 'running' as const, operation_id: id, stage: operation.stage };
 }
 
-export function runPcbAnalysis(path: string, file: string, waitMs: number) {
+export async function runPcbAnalysis(path: string, file: string, waitMs: number) {
+    for (const [label, target] of [['PCB', path], ['analysis DSL', file]] as const) {
+        const info = await stat(resolve(target)).catch(() => undefined);
+        if (!info) throw new Error(`${label} file not found: ${resolve(target)}`);
+        if (!info.isFile()) throw new Error(`${label} path is not a file: ${resolve(target)}`);
+    }
+    if (looksLikeRoutingDsl(await readFile(resolve(file), 'utf8'))) {
+        throw new Error(
+            `this looks like a routing DSL (drc()/runAll calls): ${resolve(file)}. `
+            + 'Use run_pcb_router_dsl for routing DSL files; run_pcb_analysis takes an analysis DSL.',
+        );
+    }
+    // No await between the active check and operations.set so the single-flight guard stays atomic.
     const active = [...operations.values()].find(operation => !operation.result);
     if (active) throw new Error(`PCB analysis already running: ${active.id}`);
     let id: string;

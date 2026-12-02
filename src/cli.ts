@@ -24,6 +24,10 @@ const usage = `Usage:
   kicad-copilot-cli list | call <tool> [JSON | @file.json | -] | batch <JSON | @file.json | ->
 Batch input: [{ "name": "tool", "arguments": {} }, ...]. Results are MCP JSON.
 Sessions preserve asynchronous operations across CLI invocations. Stopping a session ends its operations.`;
+function oneLine(text: string | undefined, max = 160) {
+    const line = (text ?? '').split('\n').map(part => part.trim()).find(Boolean) ?? '';
+    return line.length > max ? `${line.slice(0, max - 3)}...` : line;
+}
 function randomNamespace(value: string) {
     // Stable across processes while keeping socket names short.
     let hash = 2166136261;
@@ -92,7 +96,7 @@ async function execute(client: Awaited<ReturnType<typeof openMcpClient>>, comman
             const page = await client.listTools(cursor ? { cursor } : undefined);
             tools.push(...page.tools); cursor = page.nextCursor;
         } while (cursor);
-        if (command === 'list') return { result: { tools } };
+        if (command === 'list') return { result: { tools: tools.map(tool => ({ name: tool.name, description: oneLine(tool.description) })) } };
         const tool = tools.find(tool => tool.name === name);
         if (!tool) throw new Error(`Unknown tool: ${name}`);
         return { result: tool };

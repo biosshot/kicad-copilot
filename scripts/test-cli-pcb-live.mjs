@@ -89,9 +89,9 @@ try {
     assert.match(board, /Edge\.Cuts/);
     assert.match(board, /"R1"/); assert.match(board, /"R2"/);
     const metadata = call('list_checkpoints', { path: pcb });
-    assert.equal(metadata.checkpoints.filter(item => item.description === 'Before PCB layout assembly').length, 1);
+    assert.equal(metadata.checkpoints.filter(item => item.description === 'Before make_pcb_layout').length, 1);
     const native = spawnSync(env.KICAD_CLI_PATH || 'kicad-cli', ['pcb', 'upgrade', '--force', pcb], { encoding: 'utf8', timeout: 30_000 });
-    assert.equal(native.status, 0, native.stderr);
+    assert.equal(native.status, 0, native.error?.message || native.stderr || 'kicad-cli pcb upgrade failed; install KiCad 9/10 or set KICAD_CLI_PATH');
     passed = true;
     console.log('Persistent CLI PCB placement passed: sizes, wait, applied checkpoint and KiCad upgrade');
 } finally {

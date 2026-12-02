@@ -1,4 +1,5 @@
 import {
+    lifecycleSourcesAvailable,
     runLifecycleAudit,
     type AnalysisResult,
     type LifecycleAuditOptions,
@@ -60,10 +61,26 @@ function trimOperations() {
     while (operations.size > 20 && finished.length) operations.delete(finished.shift()!.id);
 }
 
+/**
+ * With no lifecycle source (offline, or no provider credentials) no part is looked up. The lifecycle-category
+ * findings are dropped upstream in runLifecycleAudit; this reports the lookups as skipped. Other findings are kept.
+ */
+export function gateLifecycleResult(result: AnalysisResult): AnalysisResult {
+    const lifecycle = result.lifecycle as { sources_available?: unknown } | undefined;
+    if (!lifecycle || lifecycleSourcesAvailable(lifecycle.sources_available)) return result;
+    result.skipped = [
+        ...result.skipped,
+        'Lifecycle lookups were skipped: no lifecycle source available (offline or no provider credentials).',
+    ];
+    if (result.status === 'pass') result.status = 'warn';
+    result.summary = `${result.summary} Lifecycle lookups skipped: no lifecycle source available.`;
+    return result;
+}
+
 async function execute(operation: LifecycleOperation, path: string, options: LifecycleAuditOptions) {
     try {
         operation.stage = 'querying_distributors';
-        operation.result = await runLifecycleAudit(path, options, operation.controller.signal);
+        operation.result = gateLifecycleResult(await runLifecycleAudit(path, options, operation.controller.signal));
         operation.status = 'completed';
         operation.stage = 'completed';
     } catch (error) {
@@ -109,6 +126,7 @@ export async function waitLifecycle(operationId: string, waitMs = 30_000) {
 export function cancelLifecycle(operationId: string) {
     const operation = operations.get(operationId);
     if (!operation) throw new Error(`Lifecycle operation not found: ${operationId}`);
-    if (operation.status === 'running') operation.controller.abort();
+    if (operation.status !== 'running') return { status: operation.status, operation_id: operationId };
+    operation.controller.abort();
     return { status: 'cancel_requested' as const, operation_id: operationId };
 }

@@ -11,6 +11,7 @@ import {
 } from './sexpr/ast';
 import {
     footprintAt,
+    footprintIsGenerated,
     footprintLayer,
     footprintReference,
     listChildren,
@@ -407,6 +408,18 @@ function generatedPads(
     return result;
 }
 
+export function removeGeneratedFootprints(root: SExpression[]) {
+    let removed = 0;
+    for (let index = root.length - 1; index >= 0; index--) {
+        const item = root[index];
+        if (isSExpressionList(item) && listHead(item) === 'footprint' && footprintIsGenerated(item)) {
+            root.splice(index, 1);
+            removed++;
+        }
+    }
+    return removed;
+}
+
 export function applyBoardAssemble(root: SExpression[], version: number, assemble: BoardAssemble) {
     const offset = layoutOffset(root, assemble);
     moveComponents(root, assemble, offset);
@@ -415,6 +428,9 @@ export function applyBoardAssemble(root: SExpression[], version: number, assembl
         removeBoardOutline(root);
         root.push(...outline);
     }
+    // Generated board-only footprints (#PAD_n, #HOLE_n) are fully derived from the layout, so a re-layout
+    // replaces the previous set instead of appending a second copy of every hole.
+    removeGeneratedFootprints(root);
     root.push(...generatedPads(root, assemble, offset, version));
     return root;
 }

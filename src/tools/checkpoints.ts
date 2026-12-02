@@ -25,7 +25,7 @@ export function registerCheckpointTools(server: McpServer) {
         'save_checkpoint',
         {
             title: 'Save KiCad Checkpoint',
-            description: `Save an exact checkpoint of one KiCad file. Agent instructions: ${SKILL_DOC_PATH}`,
+            description: `Save an exact checkpoint of one .kicad_sch or .kicad_pcb file. Agent instructions: ${SKILL_DOC_PATH}`,
             inputSchema: z.object({
                 path: z.string().min(1).describe('Target KiCad file path.'),
                 description: z.string().max(100).optional().describe('Short checkpoint description.'),

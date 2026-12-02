@@ -74,6 +74,18 @@ export async function runTool(operation: () => Promise<unknown>) {
     }
 }
 
+/** Like runCompactTool, but a run that ended with status 'failed' is returned with isError: true and its payload kept. */
+export async function runOperationTool(operation: () => Promise<unknown>) {
+    try {
+        const value = await operation();
+        const result = await spillingResult(value, true);
+        const failed = typeof value === 'object' && value !== null && (value as { status?: unknown }).status === 'failed';
+        return failed ? { ...result, isError: true } : result;
+    } catch (error) {
+        return errorResult(error);
+    }
+}
+
 /** Serialize token-sensitive machine reports without indentation. */
 export async function runCompactTool(operation: () => Promise<unknown>) {
     try {

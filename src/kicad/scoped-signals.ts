@@ -20,6 +20,23 @@ export function parseSignal(value: string): SignalReference {
     if (separator <= 0 || separator === rest.length - 1) throw new Error(`invalid scoped signal: ${value}`);
     return { kind, sheet: rest.slice(0, separator), name: rest.slice(separator + 1), ...(direction ? { direction } : {}) };
 }
+/**
+ * Returns a problem description for an unusable signal_name, or undefined when it is acceptable.
+ * Validates the name as it will be written (after globalSignal()). Quotes and backslashes are allowed:
+ * the s-expression writer escapes them.
+ */
+export function signalNameProblem(value: string): string | undefined {
+    if (value === '' || value === 'NC') return undefined;
+    if (/[\u0000-\u001f\u007f]/.test(value)) return 'contains control characters';
+    if (value.includes(':::')) return "contains ':::'";
+    try {
+        parseSignal(globalSignal(value));
+    } catch (error) {
+        return error instanceof Error ? error.message : String(error);
+    }
+    return undefined;
+}
+
 export function globalSignal(name: string) {
     return name.toUpperCase() === 'NC' || /^(local|global|hier(?:_[a-z_]+)?):/.test(name) ? `global:${name}` : name;
 }

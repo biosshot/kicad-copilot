@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { basename, dirname, relative } from 'node:path';
+import { basename, dirname, extname, relative } from 'node:path';
 import { saveCheckpoint } from '../checkpoints/store';
 import { atom, findChild, parseSExpression } from '../kicad/sexpr/ast';
 import { findLists, quoteSExpression } from '../kicad/sexpr/scan';
@@ -50,6 +50,10 @@ function referenceParts(reference: string) {
  * trailing number changes. Units of one multi-unit part share a designator.
  */
 export async function annotateDesignators(path: string, mode: AnnotateMode = 'preserve') {
+    const extension = extname(path).toLowerCase();
+    if (extension !== '.kicad_sch') {
+        throw new Error(`annotate_designators expects a .kicad_sch file; got ${extension || 'a file without an extension'}: ${path}`);
+    }
     const rootPath = await projectRootSchematic(path);
     const projectName = basename(rootPath, '.kicad_sch');
     const files = await reachableSchematicFiles(rootPath);

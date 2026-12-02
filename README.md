@@ -219,7 +219,7 @@ PCB placement, mechanics, copper, and routing can be requested independently. Fo
 5. Apply only the requested stackup, rules, copper, and routing operations.
 6. Run focused PCB analysis and final native KiCad DRC.
 
-Every placement response containing a PCB is checkpointed and applied atomically, including preview and issue-bearing results; no separate assembly call exists. Solver PNG/SVG output is diagnostic. When mechanics change, the agent validates the applied board through focused analysis and a native `kicad-cli` render, then asks whether to keep, fix, or restore the result.
+A successful placement response containing a PCB is checkpointed and applied atomically. A `failed_with_layout` placement is stored but not written until `apply_operation` is called; no other assembly call exists. Solver PNG/SVG output is diagnostic. When mechanics change, the agent validates the applied board through focused analysis and a native `kicad-cli` render, then asks whether to keep, fix, or restore the result.
 
 Placement and router DSL execution remain separate operations. This keeps schematic-to-PCB synchronization explicit and makes it possible to clear or rebuild routing without deleting placed components.
 

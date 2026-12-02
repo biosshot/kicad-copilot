@@ -12,7 +12,7 @@ import { previewPcb } from '../../pcb/preview';
 import { validatePcbDsl } from '../../pcb/validate-dsl';
 import { DOCS_DIR } from '../../utils/dirs';
 import { enqueueMutation } from '../../utils/mutation-queue';
-import { runTool } from '../../utils/tool-result';
+import { runOperationTool, runTool } from '../../utils/tool-result';
 import { join } from 'node:path';
 
 const PCB_DOC_PATH = join(DOCS_DIR, 'pcb-layout', 'instructions.md');
@@ -32,10 +32,10 @@ export function registerPcbTools(server: McpServer) {
         annotations: { readOnlyHint: true, openWorldHint: false },
         inputSchema: z.object({
             path: z.string().min(1).describe('Source .kicad_pcb path.'),
-            file: z.string().min(1).describe('Trusted JavaScript analysis DSL file.'),
+            file: z.string().min(1).describe('Trusted JavaScript analysis DSL file (not a routing DSL).'),
             wait_ms: z.number().int().min(1_000).max(55_000).default(30_000),
         }),
-    }, async ({ path, file, wait_ms }) => runTool(() => runPcbAnalysis(path, file, wait_ms)));
+    }, async ({ path, file, wait_ms }) => runOperationTool(() => runPcbAnalysis(path, file, wait_ms)));
 
     const readOnly = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
     const pcbPath = z.string().min(1).describe('Target .kicad_pcb path.');
@@ -97,7 +97,7 @@ export function registerPcbTools(server: McpServer) {
 
     server.registerTool('validate_pcb_dsl', {
         title: 'Validate PCB DSL',
-        description: `Validate a JavaScript PCB placement DSL file against the PCB and its associated schematic without placing anything or writing files. Returns error, warning and info diagnostics. Run import_pcb_changes first if the PCB is not synchronized. PCB instructions: ${PCB_DOC_PATH}`,
+        description: `Validate a JavaScript (.js or .mjs) PCB placement DSL file against the PCB and its associated schematic without placing anything or writing files. Returns error, warning and info diagnostics; a non-DSL file is a tool error. Run import_pcb_changes first if the PCB is not synchronized. PCB instructions: ${PCB_DOC_PATH}`,
         annotations: readOnly,
         inputSchema: z.object({
             path: pcbPath,
@@ -141,7 +141,7 @@ export function registerPcbTools(server: McpServer) {
         'make_pcb_layout',
         {
             title: 'Make PCB Layout',
-            description: `Create and atomically apply placement, save a checkpoint, and return PNG/SVG preview paths. PCB instructions: ${PCB_DOC_PATH}`,
+            description: `Create a placement and return PNG/SVG preview paths. A successful layout (status ok) is checkpointed and applied to the PCB automatically. A failed_with_layout result is stored but not written (apply_pending true) and needs apply_operation to write it. PCB instructions: ${PCB_DOC_PATH}`,
             inputSchema: z.object({
                 path: z.string().min(1).describe('Target .kicad_pcb path.'),
                 file: z.string().min(1).describe('JavaScript PCB layout DSL file path.'),
@@ -158,7 +158,7 @@ export function registerPcbTools(server: McpServer) {
         'run_pcb_router_dsl',
         {
             title: 'Run PCB DSL',
-            description: `Apply stackup, DRC, copper-only, or routing intent through eda-copilot-router, verify natively, and commit atomically. PCB instructions: ${PCB_DOC_PATH}`,
+            description: `Apply stackup, DRC, copper-only, or routing intent through eda-copilot-router, verify natively, and commit atomically. Result field applied is true when the PCB file was written. PCB instructions: ${PCB_DOC_PATH}`,
             inputSchema: z.object({
                 path: z.string().min(1).describe('Target .kicad_pcb path.'),
                 file: z.string().min(1).describe('JavaScript PCB routing DSL file path.'),

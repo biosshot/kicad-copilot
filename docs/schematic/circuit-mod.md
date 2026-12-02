@@ -71,6 +71,8 @@ Every `add_components` entry requires:
 Use one identical `signal_name` for all pins that belong to the same net.
 Leave it empty only when the pin should remain unconnected. Use `NC` for a pin
 that should receive an explicit KiCad no-connect marker.
+`external_connect` with `NC` also works on a pin that is already connected (the old connection is removed and the marker placed);
+connecting an NC pin to a net removes the marker.
 
 | Signal | Meaning |
 | --- | --- |

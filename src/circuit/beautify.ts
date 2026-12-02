@@ -24,5 +24,5 @@ export async function beautifySchematic(path: string, blocks: SchematicBlocks) {
             search_query: c.value, block_name: selected.get(c.designator)!,
         })),
         rm_components: [...selected.keys()], add_reused_blocks: [], external_connect: null, external_rm_connect: null,
-    });
+    }, { checkpointLabel: 'Before beautify_schematic' });
 }

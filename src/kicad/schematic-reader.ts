@@ -244,8 +244,26 @@ async function exportKicadXmlNetlist(path: string) {
     }
 }
 
+async function checkedSchematicFile(path: string) {
+    const target = resolve(path);
+    const info = await stat(target).catch(() => undefined);
+    if (!info) throw new Error(`file not found: ${target}`);
+    if (info.isDirectory()) {
+        throw new Error(`expected a .kicad_sch file; got directory: ${target}. Pass one schematic file, or use get_project_info for the project tree.`);
+    }
+    const extension = extname(target).toLowerCase();
+    if (extension === '.kicad_sch') return target;
+    let hint = '';
+    if (extension === '.kicad_pro') {
+        const root = join(dirname(target), `${basename(target, extension)}.kicad_sch`);
+        const rootExists = await stat(root).then((item) => item.isFile(), () => false);
+        hint = rootExists ? ` Root sheet of this project is ${root}.` : ` Expected root sheet ${root} was not found.`;
+    }
+    throw new Error(`expected a .kicad_sch file; got ${extension || 'a file without an extension'}: ${target}.${hint}`);
+}
+
 export async function getSchematic(path: string) {
-    const { target, page } = await getSchematicContext(path);
+    const { target, page } = await getSchematicContext(await checkedSchematicFile(path));
     for (const component of target.components) for (const pin of component.pins) {
         const ref = parseSignal(pin.signal_name);
         if (ref.kind !== 'hier') continue;

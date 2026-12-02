@@ -7,6 +7,7 @@ const s = globalThis.__layoutTest;
 export const readFile = async () => 'board.rect(10, 10)';
 export const fileHash = async () => 'hash';
 export const associatedSchematicPath = async () => 'board.kicad_sch';
+export const looksLikeRoutingDsl = () => false;
 export const importPcbChanges = async () => {};
 export const createPcbLayoutInput = async () => ({});
 export const acquireLayoutLock = async () => { if (s.lock) throw Error('locked'); s.lock = true; return async () => { s.lock = false; }; };

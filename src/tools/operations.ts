@@ -2,7 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp';
 import * as z from 'zod/v4';
 import { applyOperation, cancelOperation, listOperations, waitOperation } from '../operations/control';
 import { OPERATION_ID_PATTERN } from '../operations/id';
-import { runCompactTool } from '../utils/tool-result';
+import { runCompactTool, runOperationTool } from '../utils/tool-result';
 
 const operationId = z.string().regex(
     OPERATION_ID_PATTERN,
@@ -32,7 +32,7 @@ export function registerOperationTools(server: McpServer) {
                     .describe('Wait below the common 60-second MCP request timeout.'),
             }),
         },
-        async ({ operation_id, wait_ms }) => runCompactTool(
+        async ({ operation_id, wait_ms }) => runOperationTool(
             () => waitOperation(operation_id, wait_ms),
         ),
     );
@@ -51,7 +51,7 @@ export function registerOperationTools(server: McpServer) {
         'apply_operation',
         {
             title: 'Apply Operation',
-            description: 'Retry writing a prepared make_pcb_layout result to the PCB when the first application failed (for example the file was locked). Does not run the operation again. Fails if the PCB or schematic changed since the layout was generated.',
+            description: 'Write a stored make_pcb_layout result to the PCB. Use it for a failed_with_layout result (stored but not written, apply_pending true) once the user accepts it, or to retry when the first application failed (for example the file was locked). Does not run the layout again. Fails if the PCB or schematic changed since the layout was generated.',
             annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
             inputSchema: z.object({ operation_id: operationId }),
         },

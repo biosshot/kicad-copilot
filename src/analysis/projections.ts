@@ -349,7 +349,8 @@ export function projectSchematic(raw: JsonRecord, options: SchematicAnalysisOpti
             nets: value(statistics, 'total_nets'),
             wires: value(statistics, 'total_wires'),
             no_connects: value(statistics, 'total_no_connects'),
-            kicad_version: raw.kicad_version,
+            // Value is the schematic's (generator_version) field, not the KiCad release that saved it.
+            generator_version: raw.kicad_version,
             file_version: raw.file_version,
             title_block: raw.title_block,
         });

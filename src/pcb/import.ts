@@ -29,7 +29,7 @@ import {
     token,
     visitSExpression,
 } from '../kicad/sexpr/ast';
-import { associatedSchematicPath } from './paths';
+import { associatedSchematicPath, requireKicadPcbFile } from './paths';
 
 function setChild(node: SExpression[], head: string, values: SExpression[]) {
     const existing = findChild(node, head);
@@ -113,6 +113,7 @@ function reconcileCopperNets(root: SExpression[], version: number, desired: Map<
         values.add(value);
         map.set(key, values);
     };
+    const changedPads = new Map<string, string[]>();
     for (const footprint of pcbFootprints(root)) {
         const component = desired.get(footprint);
         const nets = component ? pinNets(component) : undefined;
@@ -121,6 +122,11 @@ function reconcileCopperNets(root: SExpression[], version: number, desired: Map<
             if (!old) continue;
             const number = padNumber(pad);
             const next = component === null ? '' : (number && nets?.has(number) ? nets.get(number)! : old);
+            if (next !== old) {
+                const pads = changedPads.get(old) || [];
+                if (pads.length < 6) pads.push(`${footprintReference(footprint) || '?'}.${number || '?'}=>${next || '(no net)'}`);
+                changedPads.set(old, pads);
+            }
             add(oldToNew, old, next);
             if (next) add(newToOld, next, old);
         }
@@ -140,7 +146,13 @@ function reconcileCopperNets(root: SExpression[], version: number, desired: Map<
         const next = targets.size === 1 ? [...targets][0] : '';
         const sources = next ? newToOld.get(next) : undefined;
         if (!next || (sources && sources.size !== 1) || (next !== old && copperNets.has(next))) {
-            throw new Error(`PCB_IMPORT_AMBIGUOUS_COPPER_NET: existing copper on ${old} cannot be safely synchronized (split, merge, or removed net); resolve the copper before importing.`);
+            const show = (values?: Set<string>) => values?.size ? [...values].map((value) => value || '(no net)').join(', ') : '(none)';
+            const reason = !next
+                ? `its pads would move to: ${show(targets)}`
+                : sources && sources.size !== 1
+                    ? `${next} would merge copper from: ${show(sources)}`
+                    : `${next} already has copper`;
+            throw new Error(`PCB_IMPORT_AMBIGUOUS_COPPER_NET: existing copper on ${old} cannot be safely synchronized (${reason}); pads changing net: ${(changedPads.get(old) || []).join(', ') || 'n/a'}; resolve the copper before importing.`);
         }
         renames.set(old, next);
     }
@@ -252,6 +264,7 @@ function replaceRootItem(root: SExpression[], previous: SExpression[], next: SEx
 }
 
 export async function importPcbChanges(pcbPathInput: string, schematicOverride?: string | null) {
+    await requireKicadPcbFile(pcbPathInput);
     const pcb = await readPcb(pcbPathInput);
     const schematicPath = await associatedSchematicPath(pcb.path, schematicOverride);
     const { components } = await getPcbSchematic(schematicPath);
@@ -341,7 +354,7 @@ export async function importPcbChanges(pcbPathInput: string, schematicOverride?:
 
     if (serializePcb(pcb.root) === pcb.source) return 'ok';
 
-    await saveCheckpoint(pcb.path, 'Before PCB import');
+    await saveCheckpoint(pcb.path, 'Before import_pcb_changes');
     await atomicWritePcb(pcb.path, pcb.source, pcb.root);
     return 'ok';
 }

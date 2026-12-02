@@ -10,10 +10,13 @@ import { withSchematicChanges } from '../kicad/schematic-writer';
 import { setHierarchicalLabelDirections, synchronizeHierarchy } from '../kicad/schematic-hierarchy';
 import { projectConnections, SchematicPage, validateKiCadConnectivity, validateRetainedConnections } from '../kicad/schematic-connectivity';
 import { readFile } from 'node:fs/promises';
-import { parseSignal } from '../kicad/scoped-signals';
+import { extname } from 'node:path';
+import { parseSignal, signalNameProblem } from '../kicad/scoped-signals';
 
 type ExtractCircuitOptions = {
     onAssembly?: (assembly: CircuitAssembly) => void | Promise<void>;
+    /** Label of the automatic checkpoint; defaults to the extract_circuit tool. */
+    checkpointLabel?: string;
 };
 
 function baseDesignator(value: string) {
@@ -26,6 +29,26 @@ function hasRequestedChanges(circuit: CircuitMod) {
         || Boolean(circuit.rm_components?.length)
         || Boolean(circuit.external_connect?.length)
         || Boolean(circuit.external_rm_connect?.length);
+}
+
+/** Reject malformed signal names before anything is written to the schematic. */
+function validateSignalNames(circuit: CircuitMod) {
+    const signals: Array<{ where: string; signal: string }> = [
+        ...circuit.add_components.flatMap((c) => c.pins.map((p) => ({ where: `${c.designator}.${p.pin_number}`, signal: p.signal_name }))),
+        ...(circuit.external_connect ?? []).map((c) => ({ where: `${c.designator}.${c.pin_number}`, signal: c.signal_name })),
+        ...circuit.add_reused_blocks.flatMap((b) => b.ports.map((p) => ({ where: `${b.block_uuid}.${p.port_number}`, signal: p.signal_name }))),
+    ];
+    const problems = signals
+        .map(({ where, signal }) => ({ where, signal, problem: signalNameProblem(signal) }))
+        .filter((item): item is { where: string; signal: string; problem: string } => item.problem !== undefined);
+    if (!problems.length) return;
+    const listed = problems.slice(0, 5)
+        .map((item) => `${item.where} signal_name ${JSON.stringify(item.signal)} ${item.problem}`)
+        .join('; ');
+    throw new Error(
+        `invalid signal_name (${problems.length} rejected, nothing written): ${listed}. `
+        + 'Use a net name such as "+3V3", a scoped form like "global:+3V3" or "local:<sheet>:<name>", "NC", or "" for unconnected.',
+    );
 }
 
 function pinSignal(circuit: ExplainCircuit, designator: string, pinNumber: string | number) {
@@ -90,11 +113,16 @@ export async function extractCircuit(
     circuit: CircuitMod,
     options: ExtractCircuitOptions = {},
 ) {
+    const extension = extname(path).toLowerCase();
+    if (extension !== '.kicad_sch') {
+        throw new Error(`extract_circuit expects a .kicad_sch file; got ${extension || 'a file without an extension'}: ${path}`);
+    }
     if (!hasRequestedChanges(circuit)) throw new Error('no circuit changes requested');
+    validateSignalNames(circuit);
     const context = await prepareSchematicInput(path, circuit);
     circuit = context.circuit;
     const { target: inputCircuit, project: projectCircuit } = context;
-    const checkpointId = await saveCheckpoint(path, 'Before extract_circuit');
+    const checkpointId = await saveCheckpoint(path, options.checkpointLabel ?? 'Before extract_circuit');
     const response = await generateCircuit({
         circuit,
         inputCircuit: projectCircuit,
@@ -109,6 +137,13 @@ export async function extractCircuit(
         inputCircuit,
         projectCircuit,
     );
+    // The layout backend turns an NC request on an already-connected pin into a plain disconnect.
+    // Re-add the request so the assembler places the explicit no-connect marker.
+    for (const item of circuit.external_connect ?? []) {
+        if (item.signal_name.trim() !== 'NC') continue;
+        const exists = (assembly.added_net ?? []).some(n => n.designator === item.designator && String(n.pin_number) === String(item.pin_number));
+        if (!exists) assembly.added_net = [...(assembly.added_net ?? []), { designator: item.designator, pin_number: item.pin_number, net: 'NC' }];
+    }
     await options.onAssembly?.(assembly);
     try {
         return await withSchematicChanges(async () => {

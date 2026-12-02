@@ -31,6 +31,8 @@ For overhang:
 4. Do not protrude farther than needed.
 5. Ask the user for the required protrusion when enclosure geometry is important and unavailable.
 
+Through-hole pin headers (for example 1xN) have no meaningful mating face: `edgePlace` with `face: "any"` may leave a long header perpendicular to the edge, or even inside the board, without a diagnostic. For such parts add an explicit orientation (`fixed({ rotate: 0 })` or `.faceAt0(...)` with `face: "outward"`), then check `get_pcb_component_sizes` (width x height at rotate 0) and the placement preview that the header lies along the edge.
+
 If automatic face detection is uncertain or reports a warning, inspect the footprint/datasheet and declare `.faceAt0(...)` before `.edgePlace(...)` or `.edgeMount(...)`.
 
 ## 3. Keepouts and access

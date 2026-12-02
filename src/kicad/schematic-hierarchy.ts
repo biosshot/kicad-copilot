@@ -60,7 +60,9 @@ export async function synchronizeHierarchy(rootPath: string) {
                 changedInterfaces.set(path, [...changedInterfaces.get(path) ?? [], nativeProperty(sheet, 'Sheetname')]);
             }
             for (const pin of originalPins) if (!ports.some(p => p.name === atom(pin[1]))) {
-                throw new Error(`sheet pin has no hierarchical label: ${nativeProperty(sheet, 'Sheetname')}.${atom(pin[1])}`);
+                throw new Error(`sheet pin has no hierarchical label: ${nativeProperty(sheet, 'Sheetname')}.${atom(pin[1])}. `
+                    + 'The child sheet no longer defines this port (for example after restore_checkpoint of the child). '
+                    + `Re-create the hierarchical label "${atom(pin[1])}" in the child sheet, or restore the parent sheet to a checkpoint taken at the same time.`);
             }
             const at = position(sheet), size = position(sheet, 'size');
             for (const port of ports) {

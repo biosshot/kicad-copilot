@@ -93,7 +93,7 @@ explicitly selects them. Locked copper is never removed.
 1. Resolve the exact PCB/project. For an existing design, run focused baseline `analyze_pcb` and DRC only when comparison is needed.
 2. Resolve the stack source and write one complete intent-driven DSL transaction with exactly one terminal.
 3. Call `run_pcb_router_dsl`. If it returns `status: "running"`, wait with `wait_operation` until terminal.
-4. The candidate is applied after a PCB checkpoint even when `native_verification` is `failed`; inspect diagnostics.
+4. The candidate is applied after a PCB checkpoint even when `native_verification` is `failed`; inspect diagnostics. The result's `applied` field is `true` only when the board files (`.kicad_pcb`, plus `.kicad_pro`/`.kicad_dru` for rule-applying terminals) actually differ after the run (checked by content hash). When the router returns the board unchanged (for example it selects the pre-route checkpoint and reports `status: "partial"`), `applied` is `false`, nothing is written, no checkpoint is saved, and a `PCB_DSL_NO_BOARD_CHANGE` info diagnostic is added. `status` describes the routing outcome, not whether the file changed. A routing DSL passed to `run_pcb_analysis` or `make_pcb_layout` is rejected up front.
 5. Run one focused `analyze_pcb`:
    - stack/rules: `overview`, `dfm`;
    - zones/planes/stitching: `connectivity`, `power`, `dfm`;
